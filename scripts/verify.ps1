@@ -17,6 +17,7 @@ if (Get-Command -Name node -ErrorAction SilentlyContinue) {
     Invoke-CheckedCommand "node" @("--check","web/route.js")
     Invoke-CheckedCommand "node" @("tests/route.cjs")
     Invoke-CheckedCommand "node" @("tests/search.cjs")
+    Invoke-CheckedCommand "node" @("tests/task.cjs")
     Invoke-CheckedCommand "node" @("tests/matches.cjs")
     Invoke-CheckedCommand "node" @("tests/history.cjs")
 }

@@ -14,6 +14,7 @@ if command -v node >/dev/null 2>&1; then
     node --check web/route.js
     node tests/route.cjs
     node tests/search.cjs
+    node tests/task.cjs
     node tests/matches.cjs
     node tests/history.cjs
 fi
