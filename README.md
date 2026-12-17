@@ -4,7 +4,7 @@
 
 [在线筛选](https://sts2-seed.cjanus.top/) · [时间轴与分享码](docs/spec-v2.md) · [查询示例](docs/query.md) · [自部署](docs/serve.md) · [GitHub](https://github.com/ChtJT/sts2-rollseed)
 
-本分支为 v1.3 开发版。在线站点和 [v1.2.0 源码](https://github.com/ChtJT/sts2-rollseed/tree/v1.2.0) 的功能可能与下文不同。
+**v1.3.0** 支持时间轴和逻辑视图、条件分享、刷新后继续搜索，以及带前提的路线清单。本机客户端还可以通过 [MCP](docs/mcp.md) 调用搜索引擎。
 
 ![三人条件筛种界面](docs/preview.png)
 
