@@ -767,6 +767,7 @@ async function startSearch(resume) {
   const active = new AbortController();
   controller = active;
   renderOutput(); updateActions();
+  revealOutput();
   const refresh = (rows = []) => {
     run.origin ||= ses.start;
     run.next = ses.next;
@@ -1218,6 +1219,7 @@ async function inspect() {
   $('#code').value = seed; S.code = seed; saveDraft();
   S.inspecting = true; updateActions();
   $('#output').replaceChildren(h('div', { class: 'loading' }, h('i'), '正在分析 ', seed, ' …'));
+  revealOutput();
   try {
     const res = await post('/api/inspect', { seed, party: partyBody() });
     const result = await res.json();
@@ -1647,7 +1649,34 @@ function setPage(page) {
 }
 
 /* ───────── 初始化 ───────── */
+function revealOutput() {
+  if (getComputedStyle($('#controls')).position === 'static') {
+    $('#output').scrollIntoView({block:'start'});
+  }
+}
+
+// The sticky column starts below the title and gains space as it scrolls
+// out of view. Keep the action buttons outside the editable scroll area.
+function fitControls() {
+  const controls = $('#controls');
+  let pending = false;
+  function fit() {
+    pending = false;
+    if ($('#workspace').hidden || getComputedStyle(controls).position !== 'sticky') return;
+    const inset = Math.ceil(controls.getBoundingClientRect().top) + 16;
+    controls.style.setProperty('--pane-inset', inset + 'px');
+  }
+  function schedule() {
+    if (!pending) { pending = true; requestAnimationFrame(fit); }
+  }
+  window.addEventListener('scroll', schedule, {passive:true});
+  window.addEventListener('resize', schedule);
+  const observer = new ResizeObserver(schedule);
+  for (const el of $$('header, .title')) observer.observe(el);
+  schedule();
+}
 function bind() {
+  fitControls();
   $$('#nav button').forEach(b => b.addEventListener('click', () => setPage(b.dataset.page)));
   $('#level').replaceChildren(...Array.from({ length: 11 }, (_, i) => h('option', { value: String(i), text: i ? `进阶 ${i}` : '无进阶' })));
   $('#level').addEventListener('change', e => { S.party.ascension = int(e.target.value, 0); changed(); });

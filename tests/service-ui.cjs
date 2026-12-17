@@ -30,6 +30,15 @@ async function run() {
     await page.goto(origin);
     await el('#verline').getByText('服务端计算').waitFor();
     assert.equal(await el('#verNum').textContent(),'0.115.0');
+    for (const [width, height] of [[1366,768],[1024,720],[1440,940],[1350,950]]) {
+      await page.setViewportSize({width, height});
+      await page.waitForFunction(() => {
+        const r = document.querySelector('#go').getBoundingClientRect();
+        return r.top > 0 && r.bottom <= innerHeight &&
+          document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2).id === 'go';
+      });
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
     await click('#unlocks summary');
     await el('#cardGroups select').first().selectOption('1');
     await click('#merchantTiming summary');
@@ -99,7 +108,7 @@ async function run() {
     await set('#budget',1);
     const begin = requests.length;
     // A real one-seed query returns one match. Follow with a busy proxy,
-    // then an interrupted NDJSON tail, then an over-threshold estimate.
+    // then an interrupted NDJSON tail and a cancellable backoff.
     let seen = 0;
     const pattern = '**/api/search';
     const frame = (body, scanned, done, estimate) => JSON.stringify({
@@ -112,14 +121,14 @@ async function run() {
       if (seen === 1) return route.continue();
       if (seen === 2) return route.fulfill({status:429,headers:{'Retry-After':'1'},body:'busy'});
       if (seen === 3) return route.fulfill({body:frame(body,1,false,3)+'{"done":'});
-      return route.continue();
+      return route.fulfill({status:429,headers:{'Retry-After':'5'},body:'busy'});
     },{times:4});
     await click('#go');
     await page.waitForFunction(()=>document.querySelector('#pMsg').textContent.includes('请求过多'));
     await page.waitForFunction(()=>document.querySelector('#pMsg').textContent.includes('连接中断'));
     await page.waitForFunction(()=>document.querySelector('#pScanned').textContent==='2');
     assert.equal(await el('#results .result').count(),1);
-    await page.waitForFunction(()=>document.querySelector('#pMsg').textContent.includes('第 4 段'));
+    await page.waitForFunction(()=>document.querySelector('#pMsg').textContent.includes('请求过多'));
     await click('#pStop');
     await el('#progress[data-status=stopped]').waitFor();
     assert.deepEqual(requests.slice(begin,begin+4).map(q=>q.start),['CX79FHSKHB1L',cursor,cursor,advance(cursor,1)]);
@@ -139,6 +148,15 @@ async function run() {
     assert(await el('#tierNotice').isHidden());
     await page.setViewportSize({width:375,height:812});
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.evaluate(() => window.scrollTo(0,0));
+    await click('#go');
+    await el('#results .result').first().waitFor();
+    await page.waitForFunction(() => {
+      const r = document.querySelector('#progress').getBoundingClientRect();
+      return r.top >= document.querySelector('header').getBoundingClientRect().bottom && r.bottom <= innerHeight;
+    });
+    if (await el('#pStop').isVisible()) await click('#pStop');
+    await el('#pStop').waitFor({state:'hidden'});
     await click('#nav [data-page=saved]');
     await el('#library').getByText('详情').click();
     await el('.detail').waitFor();

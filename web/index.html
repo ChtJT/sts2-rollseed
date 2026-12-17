@@ -20,6 +20,7 @@
 <div id="presets"><button id="loadPreset">我的预设</button><button id="savePreset">保存预设</button></div></div>
 <div id="workspace">
 <section id="controls">
+<div id="fields">
 <article><div class="heading"><h2>队伍配置</h2><small id="partyModel">原版 · 全解锁</small></div>
 <div class="config"><div><label>玩家人数</label><div class="segments" id="size" role="group" aria-label="玩家人数"></div></div>
 <div><label for="level">进阶等级</label><select id="level"></select></div></div>
@@ -49,8 +50,9 @@
 </article>
 <article id="single" hidden><label>种子码<input id="code" placeholder="输入 1–12 位种子码" maxlength="12" autocomplete="off" spellcheck="false"></label>
 <p class="hint">下方提供实战核对，也可直接分析种子。</p><button id="checkHistory">用 .run 记录核对实战</button></article>
-<div class="actions"><button id="go" class="primary">开始筛选</button><button id="resume" hidden>继续搜索</button></div>
 <p class="hint" id="hint">无需启动游戏，计算由塔镜服务完成。<button id="assume" class="text">计算前提</button></p>
+</div>
+<div class="actions"><button id="go" class="primary">开始筛选</button><button id="resume" hidden>继续搜索</button></div>
 </section>
 <section id="output" aria-live="polite"></section>
 </div>
