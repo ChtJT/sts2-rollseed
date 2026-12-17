@@ -161,7 +161,7 @@ impl Rule {
         }
     }
 
-    fn in_region(&self, party: &Party, name: &str) -> bool {
+    pub(crate) fn in_region(&self, party: &Party, name: &str) -> bool {
         let data = party.version.data();
         let region = &data.maps[name];
         match self.kind {

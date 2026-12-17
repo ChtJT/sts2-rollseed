@@ -4,9 +4,50 @@
 use crate::{
     catalog::{CURSES, PAIRS, Party, REGULAR, TIERS, positive_allowed},
     engine::{potion_tier, relic_tier},
+    fast::{Backend, Draw},
     query::{Kind::*, Rule},
-    rng::Dice,
+    rng::{Dice, GAMMA, SeedBlock, mix, roll},
 };
+
+#[derive(Clone, Copy)]
+struct ShopDraw {
+    draw: usize,
+    len: usize,
+    mask: u64,
+    slots: u8,
+}
+impl ShopDraw {
+    // A child shuffle starts from this exact parent output. The second
+    // xoshiro word evolves to b ^ c ^ a. Avoid computing c and a on a hit.
+    #[inline]
+    fn allows(self, seed: u64) -> bool {
+        let a = seed.wrapping_add(GAMMA);
+        let b = a.wrapping_add(GAMMA);
+        let word = mix(b);
+        let i = ((roll(word) as u128 * self.len as u128) >> 64) as usize;
+        if self.slots & 1 != 0 && self.mask >> i & 1 != 0 {
+            return true;
+        }
+        if self.slots == 1 {
+            return false;
+        }
+        let x = mix(a);
+        let second = roll(word ^ x ^ mix(b.wrapping_add(GAMMA)));
+        let j = ((second as u128 * (self.len - 1) as u128) >> 64) as usize;
+        let original = |k| if k == i { self.len - 1 } else { k };
+        if self.slots & 2 != 0 && self.mask >> original(j) & 1 != 0 {
+            return true;
+        }
+        if self.slots & 4 == 0 {
+            return false;
+        }
+        // After two transitions the output word is a ^ d ^ (b << 17).
+        // Undo each of the preceding virtual swaps in reverse order.
+        let third = roll(x ^ mix(b.wrapping_add(2u64.wrapping_mul(GAMMA))) ^ (word << 17));
+        let k = ((third as u128 * (self.len - 2) as u128) >> 64) as usize;
+        self.mask >> original(if k == j { self.len - 2 } else { k }) & 1 != 0
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Position {
@@ -51,12 +92,12 @@ struct Slot {
 }
 #[derive(Clone)]
 enum Gate {
-    Tail {
+    First(Draw),
+    Darv {
         draw: usize,
-        len: usize,
-        mask: u64,
-        one: bool,
+        third: bool,
     },
+    Tail(ShopDraw),
     Potion {
         seat: u64,
         tier: usize,
@@ -81,11 +122,6 @@ enum Gate {
         act: usize,
         late: usize,
     },
-    Curse {
-        seat: u64,
-        n: usize,
-        index: usize,
-    },
     Offer {
         seat: u64,
         n: usize,
@@ -100,10 +136,12 @@ fn child_shuffle(seed: u64, k: usize) -> Dice {
 impl Gate {
     fn rank(&self) -> usize {
         match self {
-            Self::Curse { .. } => 0,
+            Self::First(d) if d.size < 1 << 63 => 0,
+            Self::First(_) => 1,
+            Self::Darv { .. } => 4,
             Self::Potion { .. } => 1,
-            Self::Tail { one: true, .. } => 2,
-            Self::Tail { .. } => 3,
+            Self::Tail(ShopDraw { slots: 1, .. }) => 2,
+            Self::Tail(_) => 3,
             Self::Bag { pos, lo, .. } if pos.len - lo <= 3 => 4,
             Self::Offer { .. } => 5,
             Self::Bag { .. } => 6,
@@ -114,6 +152,23 @@ impl Gate {
     fn build(r: &Rule, p: &Party) -> Option<Self> {
         let d = p.version.data();
         let n = p.players.len();
+        if r.kind == Map || matches!(r.kind, EventStatic | Boss | Elite | Enemy) && r.act == 1 {
+            // Candidate windows move after exclusions. Only the region can
+            // be inferred here, never the original queue position.
+            let maps = ["Overgrowth", "Underdocks"];
+            let index = match maps.map(|m| r.in_region(p, m)) {
+                [true, false] => 0,
+                [false, true] => 1,
+                _ => return None,
+            };
+            return Draw::new("act_selection", 0, 2, index).map(Self::First);
+        }
+        if r.kind == Ancient && r.value == "Darv" && matches!(r.act, 2 | 3) {
+            return Some(Self::Darv {
+                draw: 6 + 4 * n + 1,
+                third: r.act == 3,
+            });
+        }
         // Raw indices only. Filtering blocked events moves the candidate
         // window forward, so EventStatic cannot use this test.
         if r.kind == Event && r.act == 1 {
@@ -170,7 +225,7 @@ impl Gate {
             Opening => {
                 let n = if p.multi() { 9 } else { 10 };
                 if let Some(index) = CURSES.iter().position(|&x| x == r.value) {
-                    return Some(Self::Curse { seat, n, index });
+                    return Draw::new("NEOW", seat, n, index).map(Self::First);
                 }
                 let slots = CURSES.map(|curse| {
                     let mut s = Slot {
@@ -239,14 +294,22 @@ impl Gate {
                             mask |= 1u64 << j
                         }
                     }
-                    Some(Self::Tail {
+                    Some(Self::Tail(ShopDraw {
                         draw,
                         len: ids.len(),
                         mask,
-                        one: t == 3 || r.to == 1,
-                    })
+                        slots: if t == 3 || r.to == 1 { 1 } else { 3 },
+                    }))
                 } else {
                     let pos = Position::compile(ids, &r.value)?;
+                    if r.kind == Shop && t == 3 && r.to <= 3 && (3..=64).contains(&ids.len()) {
+                        return Some(Self::Tail(ShopDraw {
+                            draw,
+                            len: ids.len(),
+                            mask: 1u64 << pos.pos,
+                            slots: (1u8 << r.to) - (1u8 << (r.from - 1)),
+                        }));
+                    }
                     let (lo, hi) = if r.kind == Shop {
                         if t != 3 {
                             return None;
@@ -267,27 +330,23 @@ impl Gate {
     #[inline]
     fn ok(&self, h: u64) -> bool {
         match *self {
-            Self::Tail {
-                draw,
-                len,
-                mask,
-                one,
-            } => {
-                let mut r = child_shuffle(h, draw);
-                let i = r.index(len);
-                if mask >> i & 1 != 0 {
-                    return true;
+            Self::First(d) => d.accepts(h),
+            Self::Darv { draw, third } => {
+                let mut rng = Dice::stream(h, "up_front");
+                rng.skip(draw);
+                let second = rng.index(2) == 1;
+                if third {
+                    !second && rng.index(2) == 1
+                } else {
+                    second
                 }
-                if one {
-                    return false;
-                }
-                let j = r.index(len - 1);
-                mask >> (if j == i { len - 1 } else { j }) & 1 != 0
+            }
+            Self::Tail(item) => {
+                let mut parent = Dice::stream(h, "up_front");
+                parent.skip(item.draw);
+                item.allows(parent.draw())
             }
             Self::Bag { draw, pos, lo, hi } => pos.within(child_shuffle(h, draw), lo, hi),
-            Self::Curse { seat, n, index } => {
-                Dice::stream(h.wrapping_add(seat), "NEOW").index(n) == index
-            }
             Self::Offer { seat, n, ref slots } => {
                 let mut rng = Dice::stream(h.wrapping_add(seat), "NEOW");
                 let s = slots[rng.index(n)];
@@ -349,7 +408,10 @@ impl Gate {
 #[derive(Default)]
 pub(crate) struct Prefilter {
     gates: Vec<Gate>,
-    any: bool,
+    branches: Vec<Vec<Gate>>,
+    first: Vec<Draw>,
+    shops: Vec<ShopDraw>,
+    backend: Backend,
 }
 impl Prefilter {
     pub(crate) fn new(rule: &Rule, party: &Party) -> Self {
@@ -359,37 +421,118 @@ impl Prefilter {
         let compile = |branch: &Rule| {
             let mut leaves = Vec::new();
             branch.mandatory(&mut leaves);
-            leaves
-                .into_iter()
-                .filter_map(|r| Gate::build(r, party))
-                .collect::<Vec<_>>()
-        };
-        let any = rule.kind == Any;
-        let mut gates = Vec::new();
-        if any {
-            // An OR can be rejected only if every branch can be rejected.
-            for branch in &rule.children {
-                let Some(gate) = compile(branch).into_iter().min_by_key(Gate::rank) else {
-                    return Self::default();
-                };
-                gates.push(gate);
+            let mut out = Vec::new();
+            for r in leaves {
+                if r.who == -1 && r.personal() {
+                    for i in 0..party.players.len() {
+                        let mut seat = r.clone();
+                        seat.who = i as i8 + 1;
+                        out.extend(Gate::build(&seat, party));
+                    }
+                } else {
+                    out.extend(Gate::build(r, party));
+                }
             }
-        } else {
-            gates = compile(rule);
-            gates.sort_by_key(Gate::rank);
-            gates.truncate(4);
+            out
+        };
+        let mut out = Self::default();
+        if rule.kind == Any {
+            // An OR can be rejected only if every branch can be rejected.
+            // E.g. P1 has a specific potion AND two relics, OR P2 has
+            // another combination. A potion alone often passes on one seat.
+            for branch in &rule.children {
+                let mut checks = compile(branch);
+                if checks.is_empty() {
+                    return Self::default();
+                }
+                checks.sort_by_key(Gate::rank);
+                checks.truncate(3);
+                out.branches.push(checks);
+            }
+            return out;
         }
-        Self { gates, any }
+        let mut gates = compile(rule);
+        for (i, pick) in party.picks.iter().enumerate() {
+            if let Some(k) = CURSES.iter().position(|x| x == pick) {
+                let n = if party.multi() { 9 } else { 10 };
+                gates.extend(Draw::new("NEOW", i as u64, n, k).map(Gate::First));
+            }
+        }
+        gates.sort_by_key(Gate::rank);
+        for gate in gates {
+            if out.first.len() + out.gates.len() + out.shops.len() >= 8 {
+                break;
+            }
+            match gate {
+                Gate::First(d) => {
+                    if !out.first.contains(&d) {
+                        out.first.push(d);
+                    }
+                }
+                Gate::Tail(item) => out.shops.push(item),
+                _ => out.gates.push(gate),
+            }
+        }
+        out.shops.sort_by_key(|s| s.draw);
+        if !out.first.is_empty() {
+            out.backend = Backend::detect();
+        }
+        out
     }
     pub(crate) fn enabled(&self) -> bool {
-        !self.gates.is_empty()
+        !self.branches.is_empty()
+            || !self.gates.is_empty()
+            || !self.first.is_empty()
+            || !self.shops.is_empty()
+    }
+    pub(crate) fn sparse(&self) -> bool {
+        self.first.first().is_some_and(|d| d.size < 1 << 63) || self.shops.len() >= 2
+    }
+    #[inline]
+    fn rest(&self, h: u64) -> bool {
+        if !self.shops.is_empty() {
+            // Seats refer to draws from one shared parent. Multiple targets
+            // can share a bag and must see the very same shuffle seed.
+            let mut parent = Dice::stream(h, "up_front");
+            let mut next = 0;
+            let mut seed = 0;
+            for item in &self.shops {
+                if item.draw >= next {
+                    parent.skip(item.draw - next);
+                    seed = parent.draw();
+                    next = item.draw + 1;
+                }
+                if !item.allows(seed) {
+                    return false;
+                }
+            }
+        }
+        self.gates.iter().all(|g| g.ok(h))
+    }
+    pub(crate) fn visit(
+        &self,
+        block: SeedBlock,
+        from: usize,
+        len: usize,
+        mut accept: impl FnMut(usize) -> bool,
+    ) {
+        debug_assert!(self.branches.is_empty());
+        let (d, others) = match self.first.split_first() {
+            Some((d, rest)) => (Some(*d), rest),
+            None => (None, &[][..]),
+        };
+        self.backend.visit(block, from, len, d, |idx, h| {
+            !others.iter().all(|d| d.accepts(h)) || !self.rest(h) || accept(idx)
+        });
     }
     #[inline]
     pub(crate) fn permits(&self, h: u64) -> bool {
-        if self.any {
-            self.gates.iter().any(|g| g.ok(h))
+        if self.branches.is_empty() {
+            self.first.iter().all(|d| d.accepts(h)) && self.rest(h)
         } else {
-            self.gates.iter().all(|g| g.ok(h))
+            self.branches
+                .iter()
+                .any(|branch| branch.iter().all(|g| g.ok(h)))
         }
     }
 }
@@ -402,6 +545,34 @@ mod tests {
         rng::{ALPHABET, SeedBlock, hash},
     };
     use serde_json::json;
+    #[test]
+    fn all_three_shop_slots_match_full_shuffle() {
+        let mut d = Dice::new(31232);
+        for len in 3..=64 {
+            for _ in 0..128 {
+                let seed = d.draw();
+                let mut order: Vec<_> = (0..len).collect();
+                Dice::new(seed).shuffle(&mut order);
+                for slots in 1..=7 {
+                    for id in 0..len {
+                        let gate = ShopDraw {
+                            draw: 0,
+                            len,
+                            mask: 1 << id,
+                            slots,
+                        };
+                        let expected = order
+                            .iter()
+                            .rev()
+                            .take(3)
+                            .enumerate()
+                            .any(|(i, &j)| slots & (1 << i) != 0 && id == j);
+                        assert_eq!(gate.allows(seed), expected, "{len} {id} {slots}");
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn mandatory_filters_never_discard_reference_positives() {
         let mut dice = Dice::new(12345);
@@ -441,6 +612,12 @@ mod tests {
                         assert!(g.ok(h), "{code} {r:?}");
                         tested += 1;
                     };
+                    check(json!({"kind":"map","value":run.map()}));
+                    for act in [2, 3] {
+                        if run.act(act).ancient == "Darv" {
+                            check(json!({"kind":"ancient","value":"Darv","act":act}));
+                        }
+                    }
                     for i in 0..n {
                         for x in run.offer(i) {
                             check(json!({"kind":"opening","who":i+1,"value":x}))

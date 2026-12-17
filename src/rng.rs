@@ -4,8 +4,8 @@ use std::sync::LazyLock;
 
 pub const ALPHABET: &[u8; 34] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const P: u64 = 11400714785074694791;
-const Q: u64 = 14029467366897019727;
-const R: u64 = 1609587929392839161;
+pub(crate) const Q: u64 = 14029467366897019727;
+pub(crate) const R: u64 = 1609587929392839161;
 const S: u64 = 9650029242287828579;
 const T: u64 = 2870177450012600261;
 
@@ -54,15 +54,16 @@ fn finish(mut h: W<u64>) -> u64 {
 // contributes two additive terms before the XOR. Share 18,496 bytes across
 // every worker, never a full 34^4 table per query.
 const PAIRS: usize = 34 * 34;
-static TERMS: LazyLock<[[W<u64>; PAIRS]; 2]> = LazyLock::new(|| {
+static TERMS: LazyLock<[[u64; PAIRS]; 2]> = LazyLock::new(|| {
     [0, 16].map(|shift| {
         std::array::from_fn(|i| {
             let pair = u16::from_le_bytes([ALPHABET[i / 34], ALPHABET[i % 34]]);
-            W(u64::from(pair) << shift) * W(P)
+            (u64::from(pair) << shift).wrapping_mul(P)
         })
     })
 });
 
+#[derive(Clone, Copy)]
 pub(crate) struct SeedBlock {
     prefix: W<u64>,
     suffix: usize,
@@ -88,9 +89,62 @@ impl SeedBlock {
             return None;
         }
         let table = &*TERMS;
-        let h = self.prefix ^ (table[0][k / PAIRS] + table[1][k % PAIRS]);
-        Some(finish(W(h.0.rotate_left(23)) * W(Q) + W(R)))
+        Some(tail_hash(
+            self.prefix.0,
+            table[0][k / PAIRS],
+            table[1][k % PAIRS],
+        ))
     }
+    pub(crate) fn remaining(self) -> usize {
+        PAIRS * PAIRS - self.suffix
+    }
+    /// The inner loop only needs a prefix, one high term and a contiguous
+    /// low slice. One division per pair of changing digits, including wrap.
+    pub(crate) fn rows(
+        self,
+        from: usize,
+        len: usize,
+        mut visit: impl FnMut(usize, u64, u64, &[u64]) -> bool,
+    ) {
+        assert!(from + len <= self.remaining());
+        let table = &*TERMS;
+        let mut pos = self.suffix + from;
+        let end = pos + len;
+        while pos < end {
+            let row = pos / PAIRS;
+            let col = pos - row * PAIRS;
+            let count = (PAIRS - col).min(end - pos);
+            if !visit(
+                pos - self.suffix,
+                self.prefix.0,
+                table[0][row],
+                &table[1][col..col + count],
+            ) {
+                break;
+            }
+            pos += count;
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn tail_hash(prefix: u64, hi: u64, lo: u64) -> u64 {
+    let h = prefix ^ hi.wrapping_add(lo);
+    finish(W(h.rotate_left(23)) * W(Q) + W(R))
+}
+
+pub(crate) const GAMMA: u64 = 0x9e3779b97f4a7c15;
+pub(crate) const MIX_A: u64 = 0xbf58476d1ce4e5b9;
+pub(crate) const MIX_B: u64 = 0x94d049bb133111eb;
+#[inline(always)]
+pub(crate) fn mix(x: u64) -> u64 {
+    let x = (x ^ (x >> 30)).wrapping_mul(MIX_A);
+    let y = (x ^ (x >> 27)).wrapping_mul(MIX_B);
+    y ^ (y >> 31)
+}
+#[inline(always)]
+pub(crate) fn roll(b: u64) -> u64 {
+    b.wrapping_mul(5).rotate_left(7).wrapping_mul(9)
 }
 
 #[derive(Clone)]
@@ -99,10 +153,8 @@ pub struct Dice([u64; 4]);
 impl Dice {
     pub fn new(mut seed: u64) -> Self {
         Self(std::array::from_fn(|_| {
-            seed = seed.wrapping_add(0x9e3779b97f4a7c15);
-            let x = (seed ^ (seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-            let y = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-            y ^ (y >> 31)
+            seed = seed.wrapping_add(GAMMA);
+            mix(seed)
         }))
     }
 
@@ -113,7 +165,7 @@ impl Dice {
     #[inline]
     pub fn draw(&mut self) -> u64 {
         let [a, b, c, d] = self.0;
-        let result = b.wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        let result = roll(b);
         self.0 = [
             a ^ d ^ b,
             b ^ c ^ a,

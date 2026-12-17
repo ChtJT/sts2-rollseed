@@ -290,12 +290,13 @@ impl Scan {
             return Some(self.report(Some("wall_slice")));
         }
         let q = &self.request;
-        let chunk = if parallel && self.scanned != 0 {
+        let sparse = self.prefilter.sparse();
+        let chunk = if !sparse && parallel && self.scanned != 0 {
             2048
         } else {
             self.slice_size
         };
-        let end = q.budget.min(self.scanned + chunk);
+        let mut end = q.budget.min(self.scanned + chunk);
         let metered = self.window.is_some();
         let mut used = Duration::ZERO;
         let offset = self.scanned;
@@ -303,13 +304,67 @@ impl Scan {
             .prefilter
             .enabled()
             .then(|| SeedBlock::new(self.base.at(offset)));
+        if let Some(block) = block {
+            // Start a new prefix at the carry boundary instead of disabling
+            // the checks for the tail of a work unit.
+            end = end.min(offset + block.remaining());
+        }
         let permits = |i: usize| {
             block
                 .as_ref()
                 .and_then(|s| s.at(i - offset))
                 .is_none_or(|h| self.prefilter.permits(h))
         };
-        if parallel {
+        if sparse {
+            let block = block.expect("sparse filter");
+            let started = Instant::now();
+            let length = end - offset;
+            let stride = if parallel { 8192 } else { length };
+            let jobs = length.div_ceil(stride);
+            let remaining = q.limit - self.found;
+            let worker = |i: usize| {
+                timed(metered, || {
+                    let mut hits = Vec::new();
+                    let from = i * stride;
+                    self.prefilter
+                        .visit(block, from, stride.min(length - from), |pos| {
+                            let bytes = self.base.at(offset + pos);
+                            let run = Run::new(std::str::from_utf8(&bytes).unwrap(), &q.party);
+                            if q.filter.matches(&run) {
+                                hits.push(pos);
+                            }
+                            hits.len() < remaining
+                        });
+                    hits
+                })
+            };
+            let batches: Vec<_> = if jobs > 1 {
+                (0..jobs).into_par_iter().map(worker).collect()
+            } else {
+                vec![worker(0)]
+            };
+            used += batches.iter().map(|b| b.1).sum::<Duration>();
+            used += timed(metered, || {
+                self.scanned = end;
+                for pos in batches.into_iter().flat_map(|(hits, _)| hits) {
+                    let code = self.base.string(offset + pos);
+                    self.results
+                        .push(Self::snapshot(q, &self.groups, &Run::new(&code, &q.party)));
+                    self.found += 1;
+                    if self.found == q.limit {
+                        self.scanned = offset + pos + 1;
+                        break;
+                    }
+                }
+            })
+            .1;
+            // Cap overshoot for expensive conjunctions. Only widen slices
+            // after measuring the complete predicate, never on a hit count.
+            let target =
+                (self.scanned - offset) as u128 * 1500 / started.elapsed().as_micros().max(1);
+            let cap = if parallel { 131072 } else { 65536 };
+            self.slice_size = target.clamp(128, cap) as usize;
+        } else if parallel {
             let mut hits = vec![false; end - self.scanned];
             used += hits
                 .par_chunks_mut(128)
@@ -495,6 +550,10 @@ mod tests {
             json!({"kind":"any","children":[{"kind":"event","value":"DollRoom"},{"kind":"eventstatic","value":"UnrestSite","to":4}]}),
             json!({"kind":"not","children":[{"kind":"event","value":"DollRoom"}]}),
             json!({"kind":"players","children":[{"kind":"opening","value":"silken_tress"}]}),
+            json!({"kind":"any","children":[
+                {"kind":"all","children":[{"kind":"opening","value":"hefty_tablet","who":1},{"kind":"map","value":"Overgrowth"},{"kind":"opening","who":2,"value":"precise_scissors"}]},
+                {"kind":"all","children":[{"kind":"opening","value":"leafy_poultice","who":3},{"kind":"eventstatic","value":"UnrestSite","to":8}]}
+            ]}),
         ] {
             let input = json!({"party":{"version":"0.115.0","players":["Ironclad","Silent","Silent"]},
                 "filter":filter,"limit":80,"budget":4000,"start":"ZZZZZZZZZZXF","compact":true});
@@ -531,6 +590,112 @@ mod tests {
                 assert_eq!(
                     seeds,
                     expected.iter().map(|&i| base.string(i)).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+    #[test]
+    fn rare_four_seat_anchor_keeps_exact_cursor() {
+        for parallel in [false, true] {
+            let mut q: Request =
+                serde_json::from_str(include_str!("../examples/rare.json")).unwrap();
+            q.start = "000142NHK000".to_owned();
+            q.budget = 1_000_000;
+            let mut scan = Scan::new(q, false).unwrap().with_time_limits(5000, 20000);
+            assert!(scan.prefilter.sparse());
+            loop {
+                let Some(frame) = scan.advance(parallel) else {
+                    continue;
+                };
+                if frame.done {
+                    assert_eq!(frame.stop_reason, Some("limit"));
+                    assert_eq!(frame.results[0]["seed"], "000142NHL27R");
+                    assert_eq!(frame.next, "000142NHL27S");
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optimized_ranges_match_exhaustive_scan_at_carries() {
+        // Make the target from a known run so the scan must hit. Includes
+        // two different positions of one bag and different players' bags.
+        for i in 0..96usize {
+            let version = ["0.113.1", "0.115.0"][i % 2];
+            let base = Counter::parse(
+                [
+                    "ZZZZZZZZZZXR",
+                    "ZX91KL12ZZZ3",
+                    "00L4XY00VZZZ",
+                    "RX1H8N3A2Z40",
+                ][i / 2 % 4],
+            )
+            .unwrap();
+            let code = base.string(641 + i * 7);
+            let party:Party=serde_json::from_value(json!({"version":version,"players":["Ironclad","Fool","Defect","Regent"],"ascension":i%11})).unwrap();
+            let run = Run::new(&code, &party);
+            let seat = i / 8 % 4;
+            let first = run.merchant(seat).unwrap();
+            let other = run.merchant((seat + 1) % 4).unwrap();
+            let item = |who: usize, slot: usize, stock: &crate::merchant::Inventory| {
+                json!({
+                    "kind":"shoprelic","value":stock.relics[slot].id,"who":who+1,"from":slot+1,"to":slot+1
+                })
+            };
+            let map = json!({"kind":"map","value":run.map()});
+            let curse = json!({"kind":"opening","who":seat+1,"value":run.offer(seat)[2]});
+            let rule = match i / 16 {
+                0 => json!({"kind":"all","children":[map,curse]}),
+                1 => json!({"kind":"all","children":[item(seat,0,&first),item(seat,1,&first)]}),
+                2 => {
+                    json!({"kind":"all","children":[item(seat,2,&first),item((seat+1)%4,0,&other),map]})
+                }
+                3 => {
+                    json!({"kind":"all","children":[curse,item(seat,1,&first),item((seat+1)%4,2,&other)]})
+                }
+                4 => {
+                    json!({"kind":"all","children":[curse,{"kind":"opening","who":(seat+1)%4+1,"value":run.offer((seat+1)%4)[2]}]})
+                }
+                _ => {
+                    json!({"kind":"all","children":[curse,{"kind":"event","act":1,"value":run.events(1)[1],"to":4}]})
+                }
+            };
+            let input = json!({"party":party,"filter":rule,"start":base.string(0),"limit":if i%3==0{3}else{50},"budget":1600,"compact":true});
+            let q: Request = serde_json::from_value(input.clone()).unwrap();
+            let expected: Vec<_> = (0..q.budget)
+                .filter(|&j| q.filter.matches(&Run::new(&base.string(j), &q.party)))
+                .take(q.limit)
+                .collect();
+            assert!(!expected.is_empty());
+            let stop = if expected.len() == q.limit {
+                expected.last().unwrap() + 1
+            } else {
+                q.budget
+            };
+            for parallel in [true, false] {
+                let mut scan =
+                    Scan::new(serde_json::from_value(input.clone()).unwrap(), false).unwrap();
+                assert!(scan.prefilter.sparse());
+                let mut actual = Vec::new();
+                loop {
+                    let Some(p) = scan.advance(parallel) else {
+                        continue;
+                    };
+                    actual.extend(
+                        p.results
+                            .into_iter()
+                            .map(|r| r["seed"].as_str().unwrap().to_owned()),
+                    );
+                    if p.done {
+                        assert_eq!(p.next, base.string(stop));
+                        break;
+                    }
+                }
+                assert_eq!(
+                    actual,
+                    expected.iter().map(|&j| base.string(j)).collect::<Vec<_>>(),
+                    "{input}"
                 );
             }
         }
