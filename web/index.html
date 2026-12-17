@@ -5,7 +5,10 @@
 <meta name="color-scheme" content="dark"><meta name="theme-color" content="#0b0f16">
 <title>塔镜 · SpireLens</title>
 <link rel="icon" href="data:,"><link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="editor.css">
 <script src="history.js" defer></script>
+<script src="spec.js" defer></script>
+<script src="editor.js" defer></script>
 <script src="search.js" defer></script>
 <script src="route.js" defer></script>
 <script src="app.js" defer></script>
@@ -21,11 +24,13 @@
 </div></header>
 <main>
 <div class="title"><div><h1 id="title">筛选种子</h1><p id="subtitle">设置队伍和目标，寻找同一局内满足条件的种子。</p><p id="verline" class="verline"></p></div>
-<div id="presets"><button id="loadPreset">我的预设</button><button id="savePreset">保存预设</button></div></div>
+<div id="presets"><button id="loadPreset">预设与模板</button><button id="savePreset">保存预设</button><button id="shareSpec">分享码</button></div></div>
 <div id="workspace">
 <section id="controls">
 <div id="fields">
-<article><div class="heading"><h2>队伍配置</h2><small id="partyModel">原版 · 全解锁</small></div>
+<article id="squad"><details id="teamShell">
+<summary><b class="step-index">01</b><strong>队伍</strong><span id="teamLine"></span><span class="team-edit">调整</span></summary>
+<div class="heading"><h2>队伍配置</h2><small id="partyModel">原版 · 全解锁</small></div>
 <div class="config"><div><label>玩家人数</label><div class="segments" id="size" role="group" aria-label="玩家人数"></div></div>
 <div><label for="level">进阶等级</label><select id="level"></select></div></div>
 <div id="party"></div>
@@ -39,8 +44,13 @@
 <label class="pick"><span>进店前普通战</span><select id="shopAfter">
 <option value="0">0 场（初始状态）</option><option value="1">连续 1 场</option>
 <option value="2">连续 2 场</option><option value="3">连续 3 场</option></select></label>
-<p>预测第一幕首家普通商店，默认先打 1 场普通战。精英、事件、其他奖励和额外折扣都可能改变库存或价格。</p></details></article>
-<article id="conditions"><div class="heading"><h2>筛选条件</h2><span class="tools"><small id="nodeCount"></small><button id="reset" class="text">重置</button></span></div>
+<p>预测第一幕首家普通商店，默认先打 1 场普通战。精英、事件、其他奖励和额外折扣都可能改变库存或价格。</p></details></details></article>
+<article id="conditions"><div class="heading"><h2>筛选条件</h2>
+<div class="segments" id="views" role="group" aria-label="筛选视图">
+<button id="timelineView" aria-pressed="true">时间轴</button><button id="logicView" aria-pressed="false">逻辑视图</button>
+</div></div>
+<div class="condition-stats"><small id="nodeCount"></small><div id="difficulty"></div><button id="reset" class="text">重置</button></div>
+<div id="specError" role="alert" hidden></div>
 <div id="tree"></div>
 </article>
 <article id="settings">
@@ -62,6 +72,8 @@
 </div>
 <section id="library" hidden></section>
 </main>
-<dialog id="modal"><div class="heading"><h2 id="dialogTitle"></h2><button id="close" class="icon" aria-label="关闭">×</button></div><div id="body"></div></dialog>
+<dialog id="mobileCard" aria-labelledby="mobileCardTitle"><div class="heading"><h2 id="mobileCardTitle"></h2><button id="closeCard" aria-label="返回时间轴" class="icon">×</button></div>
+<div id="mobileForm"></div><button id="finishCard" class="primary">完成</button></dialog>
+<dialog id="modal" aria-labelledby="dialogTitle"><div class="heading"><h2 id="dialogTitle"></h2><button id="close" class="icon" aria-label="关闭">×</button></div><div id="body"></div></dialog>
 <div id="toast" role="status" hidden></div>
 </body></html>

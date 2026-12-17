@@ -12,7 +12,16 @@
 
 若本机有 Python 3，脚本会尝试从 Steam 库读版本标记，在打印的预览地址片段中带上版本和构建号。复制完整地址即可按本机安装版本预览。文件路径、玩家信息和原始文件不会传给开发机。没有 Python 也能手动切换版本。
 
-如果安装了 Node.js，验证脚本还会运行浏览器条件、历史记录和自动续搜的逻辑测试。自动续搜用虚拟时间核对 10 分钟边界、限流退避、突然断线、断点回绕及取消。需要完整浏览器回归时，可在已安装 Playwright 和 Chromium 的开发机执行 `node tests/service-ui.cjs`。可用 `PLAYWRIGHT_CORE` 指定 playwright-core 模块路径，`CHROMIUM` 指定浏览器路径。测试只连接临时回环服务。
+安装较新的 Node.js 后，验证脚本还会检查[条件分享示例](spec-v2.md)、历史记录、恢复和自动续搜逻辑。自动续搜用虚拟时间核对 10 分钟边界、限流退避、突然断线、断点回绕及取消。
+
+在已有 Playwright 和 Chromium 的开发机上可运行以下两组浏览器回归。用 `PLAYWRIGHT_CORE` 指定 playwright-core 模块路径，`CHROMIUM` 指定浏览器路径。测试只连接临时回环服务，使用刚构建的 release 二进制。
+
+```sh
+node tests/service-ui.cjs
+node tests/restore-ui.cjs
+```
+
+第一组包含时间轴、逻辑视图、分享码、扭蛋子项、路线复制、加分排序、375 像素宽度和同起点 v1 查询的逐项对照。第二组覆盖半帧断开、刷新、关闭重开、多标签竞争、存储限额及版本不一致。压测和 CPU 对照见[开发机记录](cpu-v13.md)。
 
 另运行 `node tests/restore-ui.cjs`，用本地分块响应在半行进度处中断，核对刷新前后的游标、计数、限流退避、跨标签页竞争、版本隔离和空间不足时的降级。使用 Node.js 22 或更新版本。
 
@@ -41,7 +50,7 @@ node scripts/check-history.cjs ./target/release/spirelens /path/to/game.run 3,1
 
 最后一条命令仅适用于 v0.113.1 的双人示例。命令只通过子进程标准输入向本地塔镜传递查询参数，输出统计、差异和跳过项。发现差异或无可比字段时退出码为 1，无法解析或执行时为 2。历史记录不要加入仓库。无 Node.js 时可以使用同一套浏览器核对逻辑。
 
-源代码包括 src、web、data、tests、examples、docs、deploy、scripts、Cargo.toml、Cargo.lock 和 README.md。网页和数据使用 include_str! 嵌入，更新后需重新编译。不要同步 target、.tools、.local、个人存档或 .git。不要把 SSH 地址或用户信息写进发布文件。
+源代码包括 src、web、data、tests、examples、docs、gpu、deploy、scripts、Cargo.toml、Cargo.lock 和 README.md。网页和数据使用 include_str! 嵌入，更新后需重新编译。不要同步 target、.tools、.local、个人存档或 .git。不要把 SSH 地址或用户信息写进发布文件。
 
 ## 原生构建
 

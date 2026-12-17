@@ -38,6 +38,7 @@ async function run() {
     assert.equal(await repo.getAttribute('rel'),'noopener noreferrer');
     assert.equal(await repo.locator('svg path').count(),1);
     assert.equal(await events.locator('script[src^=http], link[href^=http], img[src^=http]').count(),0);
+    await events.click('#logicView');
     await events.selectOption('#tree .kind','eventstatic');
     await events.click('#tree .value');
     await events.fill('.picker input','DollRoom');
@@ -118,6 +119,7 @@ async function run() {
       });
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }
+    await click('#logicView');
     await click('#unlocks summary');
     await el('#cardGroups select').first().selectOption('1');
     await click('#merchantTiming summary');
@@ -168,6 +170,7 @@ async function run() {
     assert.match(shopGuide,/首店卡牌第 \d 栏 · 「坚毅」 打折 25 金/);
     assert.match(shopGuide,/连续打完 1 场普通战/);
     assert.match(shopGuide,/留足金币/);
+    assert.match(shopGuide,/开局 99 金 \+ 普通战 15 金，预计有 114 金。单买这件够用/);
     assert.deepEqual(requests.at(-1), {seed:'CX79FHSKHB1L', party:requests[0].party});
     await click('[data-key=why]');
     assert.match(await el('.tabpanel').innerText(), /满足当前全部条件/);
@@ -253,6 +256,7 @@ async function run() {
     assert.equal(await el('.stock article').count(), 3);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     assert.deepEqual(errors, []);
+    await require('./editor-ui.cjs')(browser,origin);
     console.log('Service browser passed: event ranks and route clipboard, shop guide, reuse/fresh, Beta switching, compact gzip, detail retry/cache, rate limit, partial retry, cancellation, GPU advisory, saved, mobile');
   } finally {
     service.kill();

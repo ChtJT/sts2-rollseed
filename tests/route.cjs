@@ -41,7 +41,24 @@ for (const re of [/R0UTEXAMPLE.*0\.115\.0.*5b7e59a8/, /P2 2\/3/,/P1  领取「la
   /P1  首店药水第 1 栏 .*55 金/,/P1  首店遗物第 1 栏 .*200 金/,/P2  第 2 家商店 · 遗物第 3 栏/,
   /P1  罕见遗物袋第 2 位/,/第 3 幕 · Zone2[^]*先古  Nonupeipe[^]*宝箱.*ChestC/,
   /精英战  第 2 场/,/普通战  第 2 场 · 「N」/,/排除.*Never/,/有效第 2 位 · 原始第 3 位/,
-  /70%/,/99 金/,/MorphicGrove（全员至少 100 金）/]) assert.match(result,re);
+  /70%/,/99 金/,/MorphicGrove（全员至少 100 金）/,
+  /预计有 111 金。单买这件够用/,/单买还差 89 金/,/【全队防歪清单】/,/☐ 第 1 幕 UnrestSite · .*70%/]) assert.match(result,re);
+for (const [pick,balance] of [['silken_tress',12],['cursed_pearl',444],['golden_pearl',261]]) {
+  const one=structuredClone(run);
+  one.players[0].pick=pick;
+  one.players[0].merchant.relics[0].cost=259;
+  const plan=routePlan(one,{party,tree:leaf('shoprelic','Shovel',{who:1})});
+  assert(text(plan).includes('预计有 '+balance+' 金。'+(balance>=259?'单买这件够用':'单买还差 '+(259-balance))));
+}
+const noGold=structuredClone(run);
+delete noGold.players[0].fights[0].gold;
+assert.doesNotMatch(text(routePlan(noGold,{party,tree:leaf('shoprelic','Shovel',{who:1})})),/预计有/);
+const optional=routePlan(run,{party,tree:leaf('opening','A'),bonuses:[
+  {rule:leaf('eventstatic','UnrestSite',{from:2,to:2}),weight:4},{rule:null,weight:5}
+]});
+assert.match(text(optional),/可选加分[^]*\+4[^]*有效第 2 位 · 原始第 3 位[^]*70%/);
+assert(!optional.checks.join('').includes('70%'));
+assert.doesNotMatch(text(optional),/\+5/);
 assert.doesNotMatch(result,/Missing|P2  首店|P2  第 1 场普通战|未满足整组/);
 assert(result.indexOf('获得 12 金')<result.indexOf('首店卡牌') && result.indexOf('首店卡牌')<result.indexOf('可选「D」'));
 const blocked=render(all(leaf('event','ThermaeNonupeipe',{act:3}),leaf('event','FakeMerchant',{act:2})));
@@ -60,6 +77,7 @@ assert.doesNotMatch(routeSummary(run,{tree:alternative,party}),/70%/);
 assert.doesNotMatch(render(alternative),/70%/);
 assert.match(render(leaf('card','Missing')), /未满足整组/);
 assert.match(render(null),/未提供/);
+assert.equal(routePlan(run,{tree:null,party}).checks.length,0);
 const original=structuredClone(run);
 render(team);
 assert.deepEqual(run,original);

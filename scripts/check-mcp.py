@@ -155,6 +155,9 @@ def domain(c):
         else:
             items = [(s["who"], s["cost"], s["position"]) for s in guide["steps"] if "cost" in s]
             assert items == [(1, 25, 3), (1, 259, 2), (1, 50, 1)], items
+            wallet = [(s["estimated_gold"], s["shortfall"]) for s in guide["steps"] if "cost" in s]
+            assert wallet == [(114, 0), (114, 145), (114, 0)], wallet
+            assert "单买还差 145 金" in guide["text"]
 
     raw = {"kind": "event", "from": 4, "to": 4, "value": "DollRoom"}
     other = {"kind": "map", "value": "Underdocks"}

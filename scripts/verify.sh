@@ -11,11 +11,14 @@ python3 scripts/check-service.py target/release/spirelens --proxy
 python3 scripts/check-cache.py target/release/spirelens
 if command -v node >/dev/null 2>&1; then
     node --check web/app.js
+    node --check web/spec.js
+    node --check web/editor.js
     node --check web/search.js
     node --check web/route.js
     node tests/route.cjs
     node tests/search.cjs
     node tests/task.cjs
+    node tests/spec.cjs
     node tests/matches.cjs
     node tests/history.cjs
 fi

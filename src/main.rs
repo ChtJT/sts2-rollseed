@@ -255,6 +255,28 @@ fn routes(app: service::App) -> Router {
             get(|| async { asset("text/css; charset=utf-8", include_str!("../web/style.css")) }),
         )
         .route(
+            "/editor.css",
+            get(|| async { asset("text/css; charset=utf-8", include_str!("../web/editor.css")) }),
+        )
+        .route(
+            "/spec.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/spec.js"),
+                )
+            }),
+        )
+        .route(
+            "/editor.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/editor.js"),
+                )
+            }),
+        )
+        .route(
             "/app.js",
             get(|| async {
                 asset(

@@ -2,7 +2,7 @@
 //! do not establish a path through map coordinates.
 use super::name;
 use crate::{
-    catalog::{EventRule, Party},
+    catalog::{EventRule, Party, Version},
     engine::Run,
     merchant::Section,
     query::{Kind, Rule},
@@ -286,6 +286,22 @@ fn events(run: &Run<'_>, act: usize, targets: &BTreeSet<&str>, steps: &mut Steps
     }
 }
 
+/// Conservative one-item estimate. It is never used to filter a seed.
+fn wallet(run: &Run<'_>, i: usize, after: usize) -> Option<(u16, u16)> {
+    let start = match (run.party.version, run.party.pick(i)) {
+        (Version::Beta115, "silken_tress") => 0,
+        (Version::Beta115, "golden_pearl") => 249,
+        (Version::Beta115, "cursed_pearl") => 432,
+        (_, "silken_tress" | "golden_pearl" | "cursed_pearl" | "neows_bones") => return None,
+        _ => 99,
+    };
+    let earned = run.fights(i)[..after]
+        .iter()
+        .map(|b| b.gold.map(u16::from))
+        .sum::<Option<u16>>()?;
+    Some((start, earned))
+}
+
 fn personal(run: &Run<'_>, n: &Rule, i: usize, steps: &mut Steps) {
     use Kind::*;
     let who = i + 1;
@@ -354,11 +370,24 @@ fn personal(run: &Run<'_>, n: &Rule, i: usize, steps: &mut Steps) {
             step["cost"] = json!(item.cost);
             step["sale"] = json!(item.sale);
             step["after"] = json!(after);
+            let mut estimate = String::new();
+            if let Some((start, earned)) = wallet(run, i, after) {
+                let balance = start + earned;
+                let shortfall = item.cost.saturating_sub(balance);
+                step["estimated_gold"] = json!(balance);
+                step["shortfall"] = json!(shortfall);
+                estimate = format!("。开局 {start} 金 + 普通战 {earned} 金，预计有 {balance} 金。");
+                if shortfall == 0 {
+                    estimate += "单买这件够用。";
+                } else {
+                    estimate += &format!("单买还差 {shortfall} 金。");
+                }
+            }
             (
                 1,
                 10 * after + 6,
                 format!(
-                    "{actor} 首店{category}第 {pos} 栏 · 「{label}」 {discount}{} 金",
+                    "{actor} 首店{category}第 {pos} 栏 · 「{label}」 {discount}{} 金{estimate}",
                     item.cost
                 ),
             )
@@ -544,7 +573,7 @@ impl Guide {
             } else {
                 "按 0 场普通战的库存计算，地图未必能直接进店。".into()
             };
-            steps.note(1,10*after+5,&format!("{when}问号房开的商店也算。进店前留足金币，避免提前获得目标或消耗遗物袋。未计额外折扣与补货。"));
+            steps.note(1,10*after+5,&format!("{when}问号房开的商店也算。进店前留足金币，避免提前获得目标或消耗遗物袋。按单件估算，未指定领取时按 99 金起算。未计其他收支、遗物额外效果、额外折扣和补货。"));
         }
         for (index, targets) in event_targets.iter().enumerate() {
             let a = index + 1;

@@ -25,6 +25,22 @@ class Shelf{
 }
 async function test(){
   assert(T.valid(item));
+  const v2=clone(item);
+  v2.spec=require('../web/spec.js').capture(query.filter,query.party);
+  v2.queryKey=T.key(v2.query,v2.spec);
+  assert(T.valid(v2));
+  for (const change of [
+    spec=>spec.root.children[0].slots.value.all=['arcane_scroll'],
+    spec=>spec.root.children[0].slots.value.none=['arcane_scroll'],
+    spec=>spec.root.children[0].mode='bonus',
+    spec=>spec.scenarios[0].picks[0]='silken_tress',
+    spec=>spec.party.ascension=1
+  ]) {
+    const t=clone(v2);
+    change(t.spec);
+    t.queryKey=T.key(t.query,t.spec);
+    assert(!T.valid(t),'stale cursor with changed spec');
+  }
   assert.deepEqual(T.hydrate(item,service).base,{ms:0,found:0,cached:0,scanned:0});
   assert.equal(T.hydrate(item,service).next,'000000000000');
   assert.equal(T.key(query),T.key({...query,party:{picks:[''],players:['Silent'],ascension:0,version}}));

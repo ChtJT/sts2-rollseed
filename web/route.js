@@ -66,10 +66,29 @@ const SpireRoute = (() => {
     return {hits, exclusions, alternatives, ok:!!result?.ok};
   }
 
-  function plan(run, party, tree, tools) {
+  // An estimate for ONE purchase, never a reason to discard a seed. Only
+  // count direct, specified opening income and the fights before this visit.
+  function wallet(run,party,i,after,price) {
+    const p=run.players[i],pick=p.pick||party.picks?.[i];
+    const direct={silken_tress:0,golden_pearl:249,cursed_pearl:432};
+    const known=Object.hasOwn(direct,pick);
+    if (known && run.version!=='0.115.0' || pick==='neows_bones') return '';
+    const start=known?direct[pick]:99;
+    let earned=0;
+    for(let j=0;j<after;j++) {
+      const gold=p.fights?.[j]?.gold;
+      if (!Number.isSafeInteger(gold)) return '';
+      earned+=gold;
+    }
+    const balance=start+earned;
+    return '开局 '+start+' 金 + 普通战 '+earned+' 金，预计有 '+balance+' 金。'+
+      (balance>=price?'单买这件够用。':'单买还差 '+(price-balance)+' 金。');
+  }
+
+  function plan(run, party, tree, tools, bonuses=[], bonusOnly=false) {
     const {name,openingName,runRules,runEvents,versionText,unlockLabel,tier,describeFilter} = tools;
-    const {hits,exclusions,alternatives,ok} = witnesses(tree,run,tools);
-    const grouped = [], seen = new Set();
+    const {hits,exclusions,alternatives,ok} = bonusOnly?{hits:[],exclusions:[],ok:true}:witnesses(tree,run,tools);
+    const grouped = [], seen = new Set(), checks=new Set();
     const heading = run.seed + ' · ' + versionText(run.version);
     const lobby = party.players.map((id,i)=>seat(i) + ' ' + name(id)).join(' / ') +
       ' · 进阶 ' + party.ascension + ' · ' + unlockLabel(party);
@@ -83,6 +102,8 @@ const SpireRoute = (() => {
     }
     const setup = section('开局前核对');
     setup(0,'建房','按上方席位顺序进房。其余内容按全解锁、全地图已发现计算。');
+    if (ok) checks.add('全队核对版本、席位顺序、进阶和卡牌解锁进度');
+    if (bonusOnly) setup(1,'加分','本次没有必选条件。下方仅列出已确认的加分项和本局概况。');
     if (!ok) setup(1,'注意',tree ? '这颗种子未满足整组条件，只列出本局概况。' : '未提供原筛选条件，只列出本局概况。');
     if (alternatives) setup(2,'任选','已列出「任一满足」中命中的选项，同组满足一项即可。');
     for (const {node,boundSeat} of exclusions) {
@@ -96,6 +117,7 @@ const SpireRoute = (() => {
       const eggs = hits.filter(x=>x.i===i && x.n.kind==='capsule').map(x=>x.n.value);
       const choices = [...new Set(opts)];
       if (picked) {
+        if (ok) checks.add(who+' 领取'+title(openingName(picked,run.version)));
         const contents = capsules.has(picked) && p.capsule?.length ? '，开出' + p.capsule.map(name).join('、') : '';
         opening(i,who,'领取' + title(openingName(picked,run.version)) + contents,
           capsules.has(picked) ? '扭蛋会消耗奖励顺序和遗物袋，下方遗物袋仍按初始顺序列出。' :
@@ -117,6 +139,12 @@ const SpireRoute = (() => {
     const hasFights = hits.some(({n})=>fights.has(n.kind));
     const firstShop = hits.some(({n})=>markets[n.kind]);
     const after = run.players[0]?.merchant?.after ?? party.shop_after ?? 1;
+    if (noPick.length && (firstShop || hasFights)) checks.add(noPick.join('、')+' 未指定领取，避免改变开局奖励顺序');
+    if (hasFights || firstShop) checks.add('按普通战场次计数，途中避免精英战和额外奖励');
+    if (firstShop) checks.add('打完 '+after+' 场普通战进首店，进店前核对每人金币');
+    if (bagTargets.length || later.length || firstShop || hits.some(x=>x.n.kind==='chest')) {
+      checks.add('核对遗物袋顺序，避免提前领取目标遗物');
+    }
     for (let a=0; a<run.acts.length; ++a) {
       const act = run.acts[a];
       const nodes = hits.filter(({n})=>(n.act || 1)===a+1);
@@ -128,7 +156,7 @@ const SpireRoute = (() => {
       if (!a && firstShop) {
         add(10*after+5,'首店',after ? '连续打完 ' + after + ' 场普通战后，进入第一家普通商店。' :
           '按 0 场普通战的开局库存计算，地图未必能直接进店。',
-          '问号房开的商店也计入。进店前留足金币，避免提前获得目标遗物或额外消耗遗物袋。价格未计额外折扣和补货。');
+          '问号房开的商店也计入。进店前留足金币，避免额外消耗遗物袋。按单件估算，未指定领取时按 99 金起算。未计其他收支、遗物额外效果、额外折扣和补货。');
       }
       const wantedEvents = new Map();
       for (const {n,i,pos} of nodes) {
@@ -142,7 +170,8 @@ const SpireRoute = (() => {
         } else if (markets[n.kind]) {
           const [shelf,category] = markets[n.kind];
           const item = p.merchant[shelf][pos-1];
-          add(10*after+6,seat(i),'首店' + category + '第 ' + pos + ' 栏 · ' + obj + (item.sale ? ' 打折' : '') + ' ' + item.cost + ' 金');
+          add(10*after+6,seat(i),'首店' + category + '第 ' + pos + ' 栏 · ' + obj + (item.sale ? ' 打折' : '') + ' ' + item.cost + ' 金',
+            wallet(run,party,i,after,item.cost));
         } else if (isEvent(n)) {
           wantedEvents.set(id,n);
         } else if (n.kind==='enemy') {
@@ -167,6 +196,8 @@ const SpireRoute = (() => {
           const conditions = row.blocked ? '仅命中原始队列，当前幕、人数或先古不允许触发。' : '';
           add(301+row.raw,'事件',name(row.id) + ' · ' + rank,[conditions,info].filter(Boolean).join(' '));
           if (row.blocked || !known) continue;
+          if (row.note) checks.add('第 '+(a+1)+' 幕 '+name(row.id)+' · '+row.note);
+          if (prev.length) checks.add('进问号房前核对'+title(name(row.id))+'前序事件，跳过会改变时机');
           if (prev.length) add(301+row.raw,'前序',prev.map(x=>name(x.id) + '（' + x.note + '）').join('、'),
             '进房时若跳过这些事件，目标可能提前出现。');
           if (!a && [...prev,row].some(x=>x.rank<=5 && /至少 1\d\d 金/.test(x.note))) earlyGold = true;
@@ -182,14 +213,32 @@ const SpireRoute = (() => {
       if (bagTargets.length) add(100,'遗物袋','按初始顺序计数。额外领取、扭蛋和其他来源都可能改变顺位，无法据此确定具体房间。');
       for (const {n,i,pos} of bagTargets) add(100+pos,seat(i),tier[n.tier] + '遗物袋第 ' + pos + ' 位 · ' + title(name(n.value)));
     }
+    if (ok && bonuses.length) {
+      const extra=section('可选加分 · 不影响必选结果');
+      for (const bonus of bonuses) {
+        const maybe=witnesses(bonus.rule,run,tools);
+        if (!maybe.ok) continue;
+        const notes=new Set();
+        for (const {n,i,pos} of maybe.hits) {
+          if (isEvent(n)) {
+            const row=runEvents(run,n.act-1).find(x=>x.id===n.value);
+            if (row) notes.add([name(n.value),row.blocked?'本局跳过':row.rank && runRules(run)?'有效第 '+row.rank+' 位':'',
+              '原始第 '+row.raw+' 位',row.note].filter(Boolean).join(' · '));
+          } else if (i>=0) notes.add(seat(i)+' '+name(n.value)+(pos && (fights.has(n.kind)||markets[n.kind])?
+            '（第 '+pos+(fights.has(n.kind)?' 场':' 栏')+'）':''));
+        }
+        extra(0,'+'+bonus.weight,describeFilter(bonus.rule,false,party),[...notes].join('。'));
+      }
+    }
     for (const group of grouped) group.items.sort((l,r)=>l.order-r.order);
     const note = '按场次、进店次数和事件队列分别核对。不同队列之间没有固定先后，地图岔路需在游戏内选择。';
-    return {heading,lobby,note,groups:grouped.filter(g=>g.items.length)};
+    return {heading,lobby,note,checks:[...checks],groups:grouped.filter(g=>g.items.length)};
   }
   const multi = r => r.players.length>1;
   function text(route) {
     return [route.heading,route.lobby,route.note,...route.groups.flatMap(g=>['','【'+g.label+'】',
-      ...g.items.map(x=>'· ' + x.tag + '  ' + x.body + (x.note ? '  '+x.note : ''))])].join('\n');
+      ...g.items.map(x=>'· ' + x.tag + '  ' + x.body + (x.note ? '  '+x.note : ''))]),
+      ...(route.checks?.length?['','【全队防歪清单】',...route.checks.map(x=>'☐ '+x)]:[])].join('\n');
   }
   return {summary,plan,text};
 })();

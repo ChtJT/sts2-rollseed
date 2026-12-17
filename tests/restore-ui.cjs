@@ -126,6 +126,7 @@ async function run() {
     await p.reload();await pending(p);
     assert.equal(await p.locator('#restoreCancel').textContent(),'只看结果');
     assert.deepEqual(await hits(p),afterStop.results.map(x=>x.seed));
+    if (!await p.locator('#level').isVisible()) await p.click('#teamShell > summary');
     await p.selectOption('#level','2');
     await p.reload();await p.locator('.recent').waitFor();
     assert.equal(await p.locator('#level').inputValue(),'2');

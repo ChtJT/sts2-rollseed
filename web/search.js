@@ -223,8 +223,17 @@ const SpireTasks = (() => {
   const vec = (v,max,fn,min=0) => Array.isArray(v) && v.length>=min && v.length<=max && v.every(fn);
   const canonical = v => JSON.stringify(v,(_,x)=>x && typeof x==='object' && !Array.isArray(x)
     ? Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])) : x);
-  function key({party,filter,limit,budget,compact,fresh}) {
-    return canonical({party,filter,limit,budget,compact:!!compact,fresh:!!fresh});
+  function key({party,filter,limit,budget,compact,fresh},spec) {
+    return canonical({party,filter,limit,budget,compact:!!compact,fresh:!!fresh,spec});
+  }
+  function validSpec(t) {
+    if (t.spec===undefined) return true;
+    try {
+      const api=typeof module!=='undefined' && module.exports?require('./spec.js'):SpireSpec;
+      const parsed=api.compile(t.spec,t.version);
+      return canonical(parsed.party)===canonical(t.query.party) &&
+        canonical(parsed.filter)===canonical(t.query.filter);
+    } catch {return false;}
   }
   function treeOK(tree) {
     let remaining = 100;
@@ -265,7 +274,7 @@ const SpireTasks = (() => {
     if (!c || !s || !p || p.version!==t.version || !vec(p.players,4,id,1) || !count(p.ascension,10) ||
         !vec(p.picks,p.players.length,x=>x===''||id(x),p.players.length) || !treeOK(q.filter) ||
         !count(q.limit,200,1) || !count(q.budget,100000000,1) || !count(q.workers,1024) ||
-        typeof q.fresh!=='boolean' || typeof q.compact!=='boolean' || t.queryKey!==key(q) ||
+        typeof q.fresh!=='boolean' || typeof q.compact!=='boolean' || !validSpec(t) || t.queryKey!==key(q,t.spec) ||
         !count(t.rounds,1000000,1) || !count(t.elapsed) || !SpireSearch.valid(c.origin) ||
         !SpireSearch.valid(c.next) || !count(c.scanned) || !count(c.found,200*t.rounds) ||
         !count(c.cached,Math.min(200,c.found)) || c.found-c.cached>c.scanned ||
@@ -287,7 +296,8 @@ const SpireTasks = (() => {
     const query={party,filter,limit,budget,workers,compact:!!compact,fresh:!!fresh};
     const cursor={origin:run.origin,next:run.next,scanned:run.scanned,found:run.found,cached:run.cached};
     const results=run.results.slice(-200).map(preview);
-    return {schema:1,taskId:run.taskId,rev:++run.rev,app,build,version:run.version,query,queryKey:key(query),
+    return {schema:1,taskId:run.taskId,rev:++run.rev,app,build,version:run.version,query,queryKey:key(query,run.spec),
+      ...(run.spec?{spec:run.spec}:{}),
       cursor,round:SpireSearch.snapshot(run.session),rounds:run.rounds,elapsed:run.ms,
       status:run.status,stopReason:run.stopReason||run.session.reason||'',createdAt:run.createdAt,
       updatedAt:Math.max(now,run.createdAt),results,trimmed:results.length!==run.found || results.some(r=>!r.compact)};
@@ -306,7 +316,7 @@ const SpireTasks = (() => {
       session.eta=session.scanned && session.estimated ? session.estimated*session.elapsed/session.scanned : null;
     }
     return {taskId,rev,createdAt,version,origin,next,scanned,found,cached,rounds,ms,session,base,
-      stopReason,status,trimmed,results,restored:true,query:t.query,tree:filter,party,message:'',start:session.start};
+      stopReason,status,trimmed,results,restored:true,query:t.query,tree:filter,party,spec:t.spec,message:'',start:session.start};
   }
   function trim(t,level) {
     return !level ? t : {...t,trimmed:true,results:level===1?t.results.map(({seed})=>({seed})):[]};
