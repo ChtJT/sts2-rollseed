@@ -9,6 +9,7 @@ Invoke-CheckedCommand "cargo" @("clippy","--locked","--all-targets","--","-D","w
 Invoke-CheckedCommand "cargo" @("test","--release","--locked","--no-fail-fast")
 Invoke-CheckedCommand "cargo" @("build","--release","--locked")
 Invoke-CheckedCommand "python" @("scripts/smoke.py","target/release/spirelens.exe")
+Invoke-CheckedCommand "python" @("scripts/check-mcp.py","target/release/spirelens.exe")
 Invoke-CheckedCommand "python" @("scripts/check-service.py","target/release/spirelens.exe","--proxy")
 Invoke-CheckedCommand "python" @("scripts/check-cache.py","target/release/spirelens.exe")
 if (Get-Command -Name node -ErrorAction SilentlyContinue) {

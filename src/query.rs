@@ -260,6 +260,43 @@ impl Rule {
         self.check(party, false, true, 0, &mut nodes)
     }
 
+    /// Assumes a checked party and act. Also used by the local tool catalog.
+    pub(crate) fn max_position(&self, p: &Party) -> usize {
+        match self.kind {
+            Card | Potion | Gold | ShopPotion | ShopRelic => 3,
+            ShopCard => 7,
+            Shop | Relic => {
+                let tier = if self.kind == Shop {
+                    "Shop"
+                } else {
+                    &self.tier
+                };
+                p.players
+                    .iter()
+                    .map(|h| p.version.data().roster[h].bags[tier].len())
+                    .min()
+                    .unwrap()
+            }
+            Event | EventStatic => self
+                .regions()
+                .iter()
+                .map(|&name| {
+                    let data = p.version.data();
+                    let region = &data.maps[name];
+                    if self.kind == EventStatic {
+                        data.event_max(region, self.act, p.multi())
+                    } else {
+                        region.events.len() - 1
+                    }
+                })
+                .max()
+                .unwrap(),
+            Enemy => (if p.multi() { 15 } else { 16 }) - self.act,
+            Elite => 15,
+            _ => 1,
+        }
+    }
+
     fn check(
         &self,
         p: &Party,
@@ -325,39 +362,7 @@ impl Rule {
                 ));
             }
         }
-        let max = match self.kind {
-            Card | Potion | Gold | ShopPotion | ShopRelic => 3,
-            ShopCard => 7,
-            Shop | Relic => {
-                let tier = if self.kind == Shop {
-                    "Shop"
-                } else {
-                    &self.tier
-                };
-                p.players
-                    .iter()
-                    .map(|h| p.version.data().roster[h].bags[tier].len())
-                    .min()
-                    .unwrap()
-            }
-            Event | EventStatic => self
-                .regions()
-                .iter()
-                .map(|&name| {
-                    let data = p.version.data();
-                    let region = &data.maps[name];
-                    if self.kind == EventStatic {
-                        data.event_max(region, self.act, p.multi())
-                    } else {
-                        region.events.len() - 1
-                    }
-                })
-                .max()
-                .unwrap(),
-            Enemy => (if p.multi() { 15 } else { 16 }) - self.act,
-            Elite => 15,
-            _ => 1,
-        };
+        let max = self.max_position(p);
         if self.from < 1 || self.from > self.to || self.to > max {
             return Err(format!("位置范围应在 1–{max} 之间。"));
         }
@@ -608,7 +613,7 @@ impl Rule {
         (0..r.party.players.len()).filter(|&i| self.children.iter().all(|c| c.eval(r, Some(i))))
     }
 
-    fn eval(&self, r: &Run<'_>, seat: Option<usize>) -> bool {
+    pub(crate) fn eval(&self, r: &Run<'_>, seat: Option<usize>) -> bool {
         let seats = 0..r.party.players.len();
         match self.kind {
             All => self.children.iter().all(|c| c.eval(r, seat)),
@@ -658,6 +663,26 @@ impl Rule {
             .skip(self.from - 1)
             .any(|s| *s == self.value.as_str())
     }
+    pub(crate) fn item_matches(&self, a: &crate::merchant::Item) -> bool {
+        a.id == self.value
+            && (!self.on_sale || a.sale)
+            && self.max_price.is_none_or(|price| a.cost <= price)
+    }
+
+    pub(crate) fn battle_matches(&self, b: &crate::engine::Battle) -> bool {
+        let id = self.value.as_str();
+        match self.kind {
+            Card => b.cards.contains(&id) || b.extra_cards.is_some_and(|v| v.contains(&id)),
+            Gold => b.gold.is_some_and(|n| id.parse::<u8>() == Ok(n)),
+            Potion => match id {
+                "yes" => b.potion,
+                "no" => !b.potion,
+                _ => b.potion_id == Some(id),
+            },
+            _ => false,
+        }
+    }
+
     fn player(&self, r: &Run<'_>, i: usize) -> bool {
         match self.kind {
             Opening => r.offer(i).contains(&self.value.as_str()),
@@ -672,30 +697,19 @@ impl Rule {
                     _ => Section::Potions,
                 };
                 let items = r.shelf(i, section);
-                items.iter().take(self.to).skip(self.from - 1).any(|a| {
-                    a.id == self.value
-                        && (!self.on_sale || a.sale)
-                        && self.max_price.is_none_or(|price| a.cost <= price)
-                })
+                items
+                    .iter()
+                    .take(self.to)
+                    .skip(self.from - 1)
+                    .any(|a| self.item_matches(a))
             }
             Shop => self.window(r.shop_order(i, self.to)),
             Relic => self.window(&r.bags(i)[self.tier.as_str()]),
-            Card | Potion | Gold => {
-                let id = self.value.as_str();
-                r.with_fights(i, self.to, |fights| {
-                    fights[self.from - 1..].iter().any(|b| match self.kind {
-                        Card => {
-                            b.cards.contains(&id) || b.extra_cards.is_some_and(|v| v.contains(&id))
-                        }
-                        Gold => b.gold.is_some_and(|n| id.parse::<u8>() == Ok(n)),
-                        _ => match id {
-                            "yes" => b.potion,
-                            "no" => !b.potion,
-                            _ => b.potion_id == Some(id),
-                        },
-                    })
-                })
-            }
+            Card | Potion | Gold => r.with_fights(i, self.to, |fights| {
+                fights[self.from - 1..]
+                    .iter()
+                    .any(|b| self.battle_matches(b))
+            }),
             _ => false,
         }
     }

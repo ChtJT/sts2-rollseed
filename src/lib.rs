@@ -5,6 +5,7 @@ mod estimate;
 mod fast;
 mod gpu;
 pub mod install;
+pub mod mcp;
 pub mod merchant;
 mod prefilter;
 pub mod query;

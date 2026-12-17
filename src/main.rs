@@ -321,6 +321,12 @@ fn browse(url: &str) {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        if args.len() != 1 {
+            return Err("mcp 只通过标准输入输出运行，不接受额外参数。".into());
+        }
+        return Ok(spirelens::mcp::serve()?);
+    }
     let mut port = 52784u16;
     let mut open = true;
     let mut options = None;
@@ -392,7 +398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "spirelens [--port 52784] [--no-browser]\nspirelens detect\nspirelens inspect <file.json>\nspirelens search <file.json> [--gpu-worker PATH [--verify-gpu]]\nspirelens serve [--port 52784] [--origin https://seeds.example.com] [--bind PRIVATE_IPV4 --proxy-secret-file PATH] [--threads N] [--capacity N] [--max-budget N] [--max-results N] [--slice-cpu-ms N] [--slice-wall-ms N] [--default-version VERSION] [--cache-mb 0-128] [--cache-file PATH]\nOnly for local load tests: serve --simulate-eight"
+                    "spirelens [--port 52784] [--no-browser]\nspirelens detect\nspirelens mcp\nspirelens inspect <file.json>\nspirelens search <file.json> [--gpu-worker PATH [--verify-gpu]]\nspirelens serve [--port 52784] [--origin https://seeds.example.com] [--bind PRIVATE_IPV4 --proxy-secret-file PATH] [--threads N] [--capacity N] [--max-budget N] [--max-results N] [--slice-cpu-ms N] [--slice-wall-ms N] [--default-version VERSION] [--cache-mb 0-128] [--cache-file PATH]\nOnly for local load tests: serve --simulate-eight"
                 );
                 return Ok(());
             }
