@@ -23,6 +23,8 @@ node tests/restore-ui.cjs
 
 第一组包含时间轴、逻辑视图、分享码、扭蛋、骨骰、先古、事件顺序、路线复制、加分排序、375 像素宽度和同起点 v1 查询的逐项对照。可单独运行 `node tests/phase-b-ui.cjs target/release/spirelens` 核对分支结果。第二组覆盖半帧断开、刷新、关闭重开、多标签竞争、存储限额及版本不一致。压测和 CPU 对照见[开发机记录](cpu-v13.md)。
 
+用 `node tests/phase-c-ui.cjs target/release/spirelens` 单独验证连通路线的模板、地图、复制、改线、手机显示和冷启动请求。用 `node tests/phase-c.cjs target/release/spirelens` 比较 Rust 与浏览器本地回放。服务进程会按 `src/assets.rs` 的依赖顺序把页面模块组合为两份静态资源，无需前端打包工具。新增文件时同时检查启动清单和 `scripts/smoke.py`。
+
 浏览器测试使用 Node.js 22 或更新版本。附加实测向量的校验方法见[验证记录](verification.md)。
 
 恢复记录存于[当前标签页](https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage)，最近 3 次搜索另存于同源的本地存储。单标签页记录限 1 MiB，最近搜索合计限 512 KiB。每次命中、页面隐藏、退出和停止时立即写入，其他进度每 2 秒写入一次。单条记录最多保留最近 200 个种子的精简预览。容量不足时依次只存种子码、只存断点和计数。浏览器拒绝写入时仍可搜索。

@@ -73,7 +73,7 @@ pub(super) fn list() -> Value {
     let party = party_schema();
     let rule = rule_schema(&kinds);
     let spec = json!({"type":"object","required":["schema","party","root"],"additionalProperties":false,
-        "description":"条件格式 2。与顶层 party、filter 互斥。开局领取放在 scenarios，每套按席位排列。下钻数据限 0.115.0。",
+        "description":"条件格式 2。与顶层 party、filter 互斥。开局领取放在 scenarios，每套按席位排列。下钻与路线限 0.115.0。root 可填 card 为 path 的全队条件，floor 用 basis 为 total 或 act、from 与 to 指定楼层，counts 用 elite 或 shop 等房型设置 min 与 max。unknown.resolve 可填 Event、Monster、Treasure 或 Shop。order 是沿途房型顺序。整棵树至多一张 path 卡。",
         "properties":{"schema":{"const":2},"party":party,"root":{"type":"object"},
             "scenarios":{"type":"array","maxItems":4,"items":{"type":"object","required":["picks"]}},
             "rank":{"type":"object"}}});

@@ -68,6 +68,8 @@ ProtectSystem=strict
 
 有可用的 gzip 时，服务器对搜索流使用一个 gzip 数据流，每条进度记录都调用 [flush](https://docs.rs/flate2/latest/flate2/write/struct.GzEncoder.html) 立即送出。首帧包含起点，普通查询的进度间隔约 120 毫秒，精简查询运行半秒后无新结果时约 500 毫秒，繁忙时另计排队。返回 `Vary: Accept-Encoding` 与 `X-Accel-Buffering: no`。支持 `br, gzip` 协商 gzip，单独的 br、空值或 `gzip;q=0` 返回原文。CDN 可能重写协商头，参见 [Cloudflare 的 Accept-Encoding 说明](https://developers.cloudflare.com/fundamentals/reference/http-headers/#accept-encoding)。
 
+地图条件可能需要多次尝试岔路。搜索器限制单颗种子的访问次数，并保留上次确认的断点。完整地图仅在请求分析时返回。含路线的分析会使用同一个 CPU 线程池，独立的分析并发名额覆盖排队与执行时间。断开连接后跳过尚未开始的计算，已在计算的请求在退出时释放名额。
+
 ## 通过 HTTPS 提供网页
 
 同一台主机上的反向代理可以转发整个站点。以下示例中的域名需换成自己的域名。
@@ -79,11 +81,13 @@ ProtectSystem=strict
 
 使用非特权账户运行。按[示例 Nginx 配置](../deploy/nginx.conf.example)设置真实域名、证书和私钥路径，在 Nginx 的 `http` 块中引入，先做配置检查。只对外提供 HTTPS 入口。反向代理需保留原始 Host，关闭响应缓冲以便及时返回搜索进度，并在客户端断开时停止上游请求。参见 [Nginx 反向代理文档](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)及 [HTTPS 配置](https://nginx.org/en/docs/http/configuring_https_servers.html)。
 
+v1.4.0 冷启动使用 `/`、`/ui.js`、`/ui.css`、`/tower.svg` 和 `/api/catalog`。静态脚本和样式由程序合并，服务启动时准备压缩副本。若代理按路径放行，请同时检查新地址和原有静态资源，包括 `/effects.js`、`/drill.js`、`/path.js`、`/map.js`、`/map.css`。所有路径均应走相同的回源认证。升级或回滚后请核对 HTML、脚本、样式与计算接口是否来自同一构建。
+
 示例把搜索、详情、目录和静态文件纳入同一来源配额，每 IP 平均每秒 5 个请求、突发 12 个、同时处理最多 16 个。经 CDN 转发时，仅从已验证的代理地址还原客户端 IP。公司或校园网络中多人可能共用 IP，必要时在入口增加账号配额。参见 [Nginx 请求频率限制](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html)和[连接数限制](https://nginx.org/en/docs/http/ngx_http_limit_conn_module.html)。
 
 **资源限制**　服务读入请求前就为搜索或分析预留名额，正文最大 64 KiB，请求读取和非流式处理的超时为 15 秒。分析并发独立限制为计算线程数的四倍，最少 4、最多 16。续搜、换批和缓存命中同样受限。网页的十分钟续搜窗口只管理单轮交互，多次请求仍可能累积耗时。建议同时监控 429、出站字节、CPU 和磁盘占用，在代理及托管平台设置流量告警和额度保护。单 IP 限制无法覆盖所有分布式来源。参见 [OWASP API4 资源消耗风险](https://owasp.org/API-Security/editions/2023/en/0xa4-unrestricted-resource-consumption/)。
 
-服务检查 Host、存在时的 Origin 和 POST 请求头。任何直接客户端都能填写这些头。需要限制访问者时应在入口配置身份认证。计算服务没有账号、计费、持久队列或跨实例进度存储。原始历史文件、角色身份和路线不会上传，站点会收到查询所需的设置与种子。建议避免记录请求正文。
+服务检查 Host、存在时的 Origin 和 POST 请求头。任何直接客户端都能填写这些头。需要限制访问者时应在入口配置身份认证。计算服务没有账号、计费、持久队列或跨实例进度存储。导入历史时，原始文件、玩家身份和历史路线留在浏览器内。站点会收到查询所需的设置与种子，包括主动填写并提交的路线前缀、分析参数和角色顺序。建议避免记录请求正文。
 
 ## 反向代理和计算节点分开运行
 
@@ -109,3 +113,5 @@ ProtectSystem=strict
 加 `--proxy` 可用临时密钥核对回源鉴权。加 `--full-capacity` 可连续两次占满默认的 96 个搜索名额，检查第 97 个请求收到 429、单种分析仍然可用以及断开后的名额回收。接入 100 房时需将 `--capacity` 调到至少 100。
 
 用 `python3 scripts/check-cache.py ./target/release/spirelens --threads 3 --rooms 100 --cache-mb 64` 检查版本和席位隔离、合并、断开回收、重启恢复与异常降级。脚本只操作自身创建的回环服务和临时目录。
+
+在独立开发机上运行 `python3 scripts/check-cache.py ./target/release/spirelens --paths-only --threads 3 --rooms 100` 可测试三组不同起点的四人查询。脚本使用临时回环进程，关闭缓存，每房最多返回 20 项。依次测试前 10 层、第三幕和三次问号宝箱的稀有条件。对照时同时检查实际扫描数、命中数和中途分片数。运行时间包含客户端解析和回环开销。

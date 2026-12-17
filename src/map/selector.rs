@@ -10,6 +10,12 @@ use std::{
 };
 
 const MAX_VISITS: usize = 100_000;
+#[derive(Debug)]
+pub(crate) enum Outcome {
+    No,
+    Found,
+    Verified(RouteRequest),
+}
 pub(crate) const TOO_COMPLEX: &str =
     "单颗种子的路线分支过多，已保留上次确认的断点。请缩短楼层范围或指定部分路线。";
 
@@ -63,6 +69,10 @@ pub(crate) struct Criterion {
     order: Vec<Room>,
     first_shop: Option<u8>,
     flags: RouteRequest,
+    // Floors in completed acts before an entirely later window. There
+    // can be no combat or room constraints in those earlier acts.
+    prior: u8,
+    draws: Option<(Room, u8, bool)>,
     exhausted: AtomicBool,
 }
 
@@ -212,6 +222,25 @@ impl Criterion {
         {
             return Err("请指定房间数量、问号落点、先后顺序或路线前缀。".into());
         }
+        let base = lens[..usize::from(last_act - 1)].iter().sum::<u8>();
+        let contained = start > base && cfg.first_shop_after.is_none();
+        let draws = counters
+            .iter()
+            .find(|c| {
+                c.from_unknown
+                    && c.min >= 2
+                    && matches!(c.kind, Room::Monster | Room::Treasure)
+                    && contained
+                    && !(flags.golden && last_act == 2)
+                    && flags.juzu_from.is_none_or(|f| f <= base + 1 || f > end)
+            })
+            .map(|c| {
+                (
+                    c.kind,
+                    c.min,
+                    flags.juzu_from.is_some_and(|f| f <= base + 1),
+                )
+            });
         Ok(Self {
             start,
             end,
@@ -220,6 +249,8 @@ impl Criterion {
             order: cfg.order,
             first_shop: cfg.first_shop_after,
             flags,
+            prior: if contained { base } else { 0 },
+            draws,
             exhausted: AtomicBool::new(false),
         })
     }
@@ -337,24 +368,65 @@ impl Criterion {
     pub(crate) fn exhausted(&self) -> bool {
         self.exhausted.load(Ordering::Relaxed)
     }
+    #[cfg(test)]
     pub(crate) fn find(&self, code: &str, p: &Party) -> Result<Option<RouteRequest>, ()> {
-        self.find_with_limit(code, p, MAX_VISITS)
+        let proof = match self.evaluate(code, p, true)? {
+            Outcome::No => None,
+            Outcome::Verified(req) => Some(req),
+            Outcome::Found => panic!("expected a route witness"),
+        };
+        assert_eq!(
+            proof.is_some(),
+            matches!(self.evaluate(code, p, false)?, Outcome::Found)
+        );
+        Ok(proof)
+    }
+    pub(crate) fn evaluate(&self, code: &str, p: &Party, proof: bool) -> Result<Outcome, ()> {
+        self.find_with_limit(code, p, proof, MAX_VISITS)
     }
     pub(crate) fn find_with_limit(
         &self,
         code: &str,
         p: &Party,
+        proof: bool,
         limit: usize,
-    ) -> Result<Option<RouteRequest>, ()> {
+    ) -> Result<Outcome, ()> {
         let seed = hash(code);
-        let maps = (1..=self.last_act)
-            .map(|a| ActMap::new(seed, a, p.multi(), p.ascension, self.flags.golden))
-            .collect::<Vec<_>>();
+        // Act layouts have independent streams. A necessary condition in
+        // the destination can fail before building the earlier maps.
+        let build = |a: u8| {
+            ActMap::build(
+                seed,
+                a,
+                p.multi(),
+                p.ascension,
+                self.flags.golden,
+                proof || self.flags.path.len() >= usize::from(a),
+            )
+        };
+        let last = build(self.last_act);
+        let mut offsets = u64::MAX;
+        if let Some((kind, min, juzu)) = self.draws {
+            let questions = last.max_questions(self.end - self.prior);
+            offsets = super::route::possible_offsets(seed, self.prior, questions, kind, min, juzu);
+            if offsets == 0 {
+                return Ok(Outcome::No);
+            }
+        }
+        let mut maps = Vec::with_capacity(usize::from(self.last_act));
+        maps.extend((1..self.last_act).map(build));
+        maps.push(last);
         let mut search = Finder {
             spec: self,
             maps: &maps,
+            offsets,
+            earlier: vec![[0u64; 7]; usize::from(self.prior)],
             visited: HashSet::new(),
-            path: vec![String::with_capacity(18); maps.len()],
+            path: if proof {
+                (0..maps.len()).map(|_| String::with_capacity(18)).collect()
+            } else {
+                vec![]
+            },
             remaining: limit,
             over_limit: false,
         };
@@ -362,13 +434,15 @@ impl Criterion {
         if search.over_limit {
             self.exhausted.store(true, Ordering::Relaxed);
             Err(())
-        } else if found {
-            Ok(Some(RouteRequest {
+        } else if found && proof {
+            Ok(Outcome::Verified(RouteRequest {
                 path: search.path,
                 ..self.flags.clone()
             }))
+        } else if found {
+            Ok(Outcome::Found)
         } else {
-            Ok(None)
+            Ok(Outcome::No)
         }
     }
     pub(crate) fn proof(&self, req: &RouteRequest) -> Value {
@@ -444,10 +518,31 @@ struct Mark {
 struct Finder<'a> {
     spec: &'a Criterion,
     maps: &'a [ActMap],
+    earlier: Vec<[u64; 7]>,
+    offsets: u64,
     visited: HashSet<Mark>,
     path: Vec<String>,
     remaining: usize,
     over_limit: bool,
+}
+
+impl ActMap {
+    fn max_questions(&self, floors: u8) -> u8 {
+        let mut suffix = [[0u8; 7]; 19];
+        for &super::Point(row, col, kind, ref exits) in self.points.iter().rev() {
+            if row >= floors {
+                continue;
+            }
+            let i = usize::from(row);
+            let after = exits
+                .iter()
+                .map(|&x| suffix[i + 1][usize::from(x)])
+                .max()
+                .unwrap_or(0);
+            suffix[i][usize::from(col)] = after + u8::from(kind == Room::Unknown);
+        }
+        suffix[0][3]
+    }
 }
 
 impl Finder<'_> {
@@ -478,21 +573,34 @@ impl Finder<'_> {
         let map = &self.maps[i];
         let point = map.spot(r, x).unwrap();
         let step = walk.enter(map, point, &self.spec.flags);
-        if !self.spec.advance(&step, &mut progress) {
-            return false;
+        if step.tf <= self.spec.prior {
+            // Every question consumes one draw even when the room is
+            // blocked. The next Ancient resets odds and the previous room.
+            let seen = &mut self.earlier[usize::from(step.tf - 1)][usize::from(x)];
+            let cursor = 1u64 << step.ctr;
+            if *seen & cursor != 0 || (step.tf == self.spec.prior && self.offsets & cursor == 0) {
+                return false;
+            }
+            *seen |= cursor;
+        } else {
+            if !self.spec.advance(&step, &mut progress) {
+                return false;
+            }
+            let mark = Mark {
+                floor: step.tf,
+                col: x,
+                previous: step.room,
+                rolls: step.ctr,
+                odds: step.odds.map(f32::to_bits),
+                progress,
+            };
+            if !self.visited.insert(mark) {
+                return false;
+            }
         }
-        let mark = Mark {
-            floor: step.tf,
-            col: x,
-            previous: step.room,
-            rolls: step.ctr,
-            odds: step.odds.map(f32::to_bits),
-            progress,
-        };
-        if !self.visited.insert(mark) {
-            return false;
+        if let Some(path) = self.path.get_mut(i) {
+            path.push(char::from(digit));
         }
-        self.path[i].push(char::from(digit));
         let ok = if step.tf == self.spec.end {
             true
         } else if point.3.is_empty() {
@@ -503,9 +611,58 @@ impl Finder<'_> {
                 .iter()
                 .any(|&c| self.try_point(i, r + 1, c, walk.clone(), progress))
         };
-        if !ok {
-            self.path[i].pop();
+        if !ok && let Some(path) = self.path.get_mut(i) {
+            path.pop();
         }
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipped_acts_and_question_bounds_preserve_the_first_route() {
+        let mut checks = 0;
+        let mut hits = [0; 5];
+        for i in 0..72 {
+            let seed = format!("PATH{i:04}");
+            let party: Party = serde_json::from_value(json!({
+                "version":"0.115.0","players":vec!["Silent";1+i%4],"ascension":([0,1,10][(i/4)%3])
+            }))
+            .unwrap();
+            let golden = i % 7 == 0;
+            let lens = lengths(&party, golden);
+            for act in 1..=3 {
+                let before = lens[..act - 1].iter().sum::<u8>();
+                for (case,mut query) in [
+                    json!({"unknown":{"resolve":"Treasure","min":2}}),
+                    json!({"unknown":{"resolve":"Monster","min":2}}),
+                    json!({"unknown":{"resolve":"Shop"},"order":["Unknown","Elite"]}),
+                    json!({"counts":{"elite":{"min":1},"shop":{"max":1}},"order":["RestSite","Boss"]}),
+                    json!({"juzu_from":before+5,"unknown":{"resolve":"Treasure","min":2}}),
+                ].into_iter().enumerate() {
+                    if case==0&&i%2==0 { query["juzu_from"]=json!(1); }
+                    if i%3==0 { query["floor"]=json!({"from":5,"to":lens[act-1]-1}); }
+                    query["golden"]=json!(golden);
+                    query["act"]=json!(act);
+                    let mut filter=Criterion::parse(&query,&party).unwrap();
+                    let got=filter.find(&seed,&party).unwrap();
+                    if got.is_some() {
+                        filter.feasible(&party).unwrap();
+                        hits[case]+=1;
+                    }
+                    filter.prior=0;
+                    filter.draws=None;
+                    let full=filter.find(&seed,&party).unwrap();
+                    assert_eq!(got,full,"{seed} {query}");
+                    checks+=1;
+                }
+            }
+        }
+        eprintln!("Compared {checks} full searches with identical paths, hits {hits:?}");
+        assert_eq!(checks, 1080);
+        assert!(hits.iter().all(|&n| n > 0));
     }
 }

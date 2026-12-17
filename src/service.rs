@@ -439,6 +439,45 @@ pub fn line(progress: &Progress) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn disconnected_inspection_cannot_free_a_queued_slot_early() {
+        use std::time::Duration;
+        let mut options = Options::default();
+        options.limits.threads = 1;
+        options.cache_mb = Some(0);
+        let service = options.build().unwrap();
+        let held: Vec<_> = (0..3)
+            .map(|_| service.reserve_inspection().unwrap())
+            .collect();
+        let slot = Arc::new(service.reserve_inspection().unwrap());
+        let (entered, wait) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        service.pool.spawn_fifo(move || {
+            let _ = entered.send(());
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+        });
+        wait.await.unwrap();
+        let query = serde_json::from_value(serde_json::json!({"seed":"MAP14",
+            "party":{"version":"0.115.0","players":["Ironclad"]},"route":{"path":["3333"]}}))
+        .unwrap();
+        // Queue the request, then drop its future before the worker can start.
+        tokio::select! {
+            biased;
+            _=service.inspect_route(query,slot)=>panic!("all CPU workers should be busy"),
+            _=tokio::task::yield_now()=>{}
+        }
+        assert!(service.reserve_inspection().is_none());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while service.reserve_inspection().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(held);
+        assert_eq!(service.inspect_slots.available_permits(), 4);
+    }
     #[test]
     fn inspections_and_searches_are_bounded_independently() {
         let mut options = Options::default();

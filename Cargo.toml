@@ -1,6 +1,6 @@
 [package]
 name = "spirelens"
-version = "1.4.0-dev.2"
+version = "1.4.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Offline seed search and inspection for solo and co-op Slay the Spire 2 runs"

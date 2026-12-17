@@ -26,13 +26,15 @@
 | 名称 | 输入 | 用途 |
 | --- | --- | --- |
 | `sts2_catalog` | 可选 `party`、`kind`、`act`、`who`、`tier`、`query`、`limit`、`offset` | 查版本、角色、可选目标 ID 和前提。按中文名或 ID 片段过滤。默认每页 30 项，最多 100 项，下一页使用 `next_offset` |
-| `sts2_inspect` | `party`、`seed` | 查一颗种子的完整预测，含各席奖励和三幕原始事件队列 |
+| `sts2_inspect` | `party` 或 `spec`、`seed`，可选 `route` | 查一颗种子的完整预测，含各席奖励和三幕原始事件队列 |
 | `sts2_search` | `party`、`filter`，可选 `start`、`limit`、`budget` | 按条件查种，返回紧凑结果。默认最多扫描 10 万颗，找到 5 颗即停 |
 | `sts2_route_guide` | `party`、`seed`，可选原始 `filter` | 生成含条件的中文 `text` 和结构化 `steps`。提供原条件时 `matches` 表示是否满足整个条件树，省略时为 null |
 
 查目录时省略队伍，默认采用 v0.115.0 单人铁甲战士。传入队伍时必须明确 `version` 和按顺序排列的 `players`。其他三个工具可以直接传队伍，也可以传内含队伍的 `spec`。`picks` 表示各席实际领取的开局选项，空串按未指定计算。完整用法见[条件与席位](query.md)。
 
-开发版 `sts2_catalog` 可用 `effects` 指定要查的物品池，例如 `{"effects":"attachedCurse","query":"羞耻"}`。将[骨骰示例](../examples/phase-b.json)作为 `sts2_search` 的参数即可测试方案选择和计分。将其中的 `spec` 和 `seed` 交给 `sts2_inspect` 或 `sts2_route_guide` 可复算同一方案。不要同时传 `spec` 和顶层 `party` 或 `filter`。详见[结果查询](phase-b.md)。
+`sts2_catalog` 可用 `effects` 指定要查的物品池，例如 `{"effects":"attachedCurse","query":"羞耻"}`。将[骨骰示例](../examples/phase-b.json)作为 `sts2_search` 的参数即可测试方案选择和计分。将其中的 `spec` 和 `seed` 交给 `sts2_inspect` 或 `sts2_route_guide` 可复算同一方案。不要同时传 `spec` 和顶层 `party` 或 `filter`。详见[结果查询](phase-b.md)。
+
+当 `sts2_catalog` 返回 `route_maps: true` 时，用[连通路线示例](../examples/phase-c.json)调用 `sts2_search`，再将同一个 `spec` 和 `seed: "000000000002"` 传给 `sts2_route_guide`。核对 `steps` 中的 `kind: "path"`、各幕 `columns` 与逐格 `rooms`，或直接查看 `text`。`sts2_inspect` 的 `route` 参数可在不搜索时分析已走路线。详见[地图与回放](routes.md)。
 
 ### 示例
 

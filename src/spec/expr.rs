@@ -1,4 +1,5 @@
 use super::{Kind, Rule, Run, drill};
+use crate::map::selector::Outcome;
 use serde_json::{Value, json};
 use std::{
     cell::OnceCell,
@@ -8,7 +9,18 @@ use std::{
 
 /// All scenarios of one seed share their map, explicit modifiers and path
 /// criterion. Evaluate it lazily only once, including when collecting proof.
-pub(super) type RouteMemo = OnceCell<Result<Option<crate::map::RouteRequest>, ()>>;
+pub(super) struct RouteMemo {
+    proof: bool,
+    pub value: OnceCell<Result<Outcome, ()>>,
+}
+impl RouteMemo {
+    pub fn new(proof: bool) -> Self {
+        Self {
+            proof,
+            value: OnceCell::new(),
+        }
+    }
+}
 pub(super) struct Evaluation<'a>(pub &'a Run<'a>, pub &'a RouteMemo);
 impl<'a> Deref for Evaluation<'a> {
     type Target = Run<'a>;
@@ -17,14 +29,11 @@ impl<'a> Deref for Evaluation<'a> {
     }
 }
 impl Evaluation<'_> {
-    fn path(
-        &self,
-        rule: &crate::map::selector::Criterion,
-    ) -> Result<Option<&crate::map::RouteRequest>, ()> {
+    fn path(&self, rule: &crate::map::selector::Criterion) -> Result<&Outcome, ()> {
         self.1
-            .get_or_init(|| rule.find(self.code(), self.party))
+            .value
+            .get_or_init(|| rule.evaluate(self.code(), self.party, self.1.proof))
             .as_ref()
-            .map(Option::as_ref)
             .map_err(|_| ())
     }
 }
@@ -211,7 +220,9 @@ impl Expr {
     pub fn eval(&self, r: &Evaluation<'_>, seat: Option<usize>) -> Truth {
         match &self.form {
             Form::Classic(v) => v.eval(r, seat).into(),
-            Form::Route(rule) => r.path(rule).map_or(Truth::Unknown, |p| p.is_some().into()),
+            Form::Route(rule) => r
+                .path(rule)
+                .map_or(Truth::Unknown, |p| (!matches!(p, Outcome::No)).into()),
             Form::All(v) => Truth::all(v.iter().map(|e| e.eval(r, seat))),
             Form::Any(v) => Truth::at_least(v.iter().map(|e| e.eval(r, seat)), 1),
             Form::Not(e) => e.eval(r, seat).negate(),
@@ -348,7 +359,7 @@ impl Expr {
             _ => {
                 let requires = match &self.form {
                     Form::Route(rule) => {
-                        if let Ok(Some(req)) = r.path(rule) {
+                        if let Ok(Outcome::Verified(req)) = r.path(rule) {
                             ev.witnesses.push(
                                 json!({"path":self.path,"seat":null,"result":rule.proof(req)}),
                             );

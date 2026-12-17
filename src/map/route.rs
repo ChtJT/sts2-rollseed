@@ -88,6 +88,43 @@ pub(super) fn roll(
     result
 }
 
+// In a single act with constant bracelet state, the first three buckets
+// cannot depend on a blocked shop (the last bucket). For each possible
+// count of earlier draws, give the player every question on a longest
+// path. A failure even with that allowance safely rules out this offset.
+pub(super) fn possible_offsets(
+    seed: u64,
+    earlier: u8,
+    questions: u8,
+    kind: Room,
+    min: u8,
+    juzu: bool,
+) -> u64 {
+    debug_assert!(matches!(kind, Room::Treasure | Room::Monster));
+    if questions < min {
+        return 0;
+    }
+    let mut start = Dice::stream(seed, "unknown_map_point");
+    let mut viable = 0;
+    for offset in 0..=earlier {
+        let mut dice = start.clone();
+        let mut odds = INITIAL;
+        let mut hits = 0;
+        for _ in 0..questions {
+            let chosen = roll(unit(dice.draw()) as f32, &mut odds, &[], juzu, false);
+            if chosen == kind {
+                hits += 1;
+                if hits >= min {
+                    viable |= 1u64 << offset;
+                    break;
+                }
+            }
+        }
+        start.draw();
+    }
+    viable
+}
+
 impl Walk {
     pub(super) fn new(seed: u64) -> Self {
         Self {

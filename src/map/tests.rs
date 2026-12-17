@@ -125,7 +125,7 @@ fn optional_map_stages() {
         assert_eq!(json!(build::quotas(&mut rng, act, asc)), v["quota"], "{q}");
         assert_eq!(rng.draws, v["pre"], "{q}");
         for (key, prune) in [("unpruned", false), ("final", true)] {
-            let layout = build::standard(seed, act, multi, asc, prune);
+            let layout = build::standard(seed, act, multi, asc, prune, true);
             assert_eq!(v[key]["ctr"], layout.terminal.unwrap().0, "{q} {key}");
             assert_eq!(v[key]["hash"], checksum(&layout), "{q} {key}");
         }
@@ -158,6 +158,24 @@ fn optional_maps() {
         assert_eq!((nodes, edges), (15961, 19581));
     }
 }
+fn layout_preserves_paths(seed: u64, act: u8, multi: bool, asc: u8, final_map: &ActMap) {
+    let raw = ActMap::build(seed, act, multi, asc, false, false);
+    assert_eq!(raw.terminal, final_map.terminal);
+    assert_eq!(raw.points.len(), final_map.points.len());
+    let mut positions = [[u8::MAX; 7]; 18];
+    for (a, b) in raw.points.iter().zip(&final_map.points) {
+        assert_eq!((a.0, a.2), (b.0, b.2));
+        positions[usize::from(a.0)][usize::from(a.1)] = b.1;
+    }
+    for (a, b) in raw.points.iter().zip(&final_map.points) {
+        assert!(
+            a.3.iter()
+                .map(|&x| positions[usize::from(a.0) + 1][usize::from(x)])
+                .eq(b.3.iter().copied())
+        );
+    }
+}
+
 #[test]
 fn optional_stress_maps() {
     let Ok(folder) = std::env::var("PHASE_C_FIXTURES") else {
@@ -173,7 +191,9 @@ fn optional_stress_maps() {
         let mut it = line.split('\t');
         let seed = it.next().unwrap();
         let mut num = || it.next().unwrap().parse::<u8>().unwrap();
-        let map = ActMap::new(base(seed), num(), num() > 1, num(), false);
+        let (act, multi, asc) = (num(), num() > 1, num());
+        let map = ActMap::new(base(seed), act, multi, asc, false);
+        layout_preserves_paths(base(seed), act, multi, asc, &map);
         let count = it.next().unwrap().parse::<usize>().unwrap();
         let expected = it.next().unwrap();
         if count != map.terminal.unwrap().0 || checksum(&map) != expected {
@@ -189,6 +209,7 @@ fn optional_stress_maps() {
 #[test]
 fn sample_layout() {
     let map = ActMap::new(base("CM0000"), 1, false, 0, false);
+    layout_preserves_paths(base("CM0000"), 1, false, 0, &map);
     assert_eq!(map.points.len(), 60);
     assert_eq!(map.points.iter().map(|p| p.3.len()).sum::<usize>(), 72);
     assert_eq!(map.points[0], Point(0, 3, Room::Ancient, vec![0, 3, 6]));

@@ -73,6 +73,9 @@ pub fn generate(
 
 impl ActMap {
     pub(crate) fn new(seed: u64, act: u8, multi: bool, asc: u8, compass: bool) -> Self {
+        Self::build(seed, act, multi, asc, compass, true)
+    }
+    fn build(seed: u64, act: u8, multi: bool, asc: u8, compass: bool, layout: bool) -> Self {
         if act == 2 && compass {
             use Room::*;
             let rooms = [
@@ -95,7 +98,7 @@ impl ActMap {
                 terminal: None,
             };
         }
-        build::standard(seed, act, multi, asc, true)
+        build::standard(seed, act, multi, asc, true, layout)
     }
 }
 

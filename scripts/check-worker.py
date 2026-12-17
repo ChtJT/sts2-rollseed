@@ -55,6 +55,11 @@ def main():
             dict(query, filter=dict(kind="map",value="Overgrowth"), budget=5),
             dict(query, filter=dict(kind="all",children=[opening,dict(kind="eventstatic",value="UnrestSite",to=7)])),
             dict(query, filter=dict(kind="all",children=BASE["filter"]["children"][4:8]),budget=30000)]
+    # The worker can reject a different first act. Coordinates and room
+    # rolls must always be verified on CPU, including the materialized path.
+    path_query=json.loads((ROOT / "examples/phase-c.json").read_text(encoding="utf-8"))
+    path_query["spec"]["root"]["children"].append(dict(card="map", slots=dict(value=dict(all=["Underdocks"]))))
+    reqs.extend([dict(path_query, compact=True, budget=512, limit=12), dict(path_query, compact=False)])
     # Stock IDs differ by seat and build. Derive each target from an actual
     # reference inspection, including two conditions on the same bag.
     rng = random.Random(701)

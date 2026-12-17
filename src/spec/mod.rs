@@ -177,7 +177,7 @@ impl Program {
         if self.exact {
             return true;
         }
-        let memo = RouteMemo::new();
+        let memo = RouteMemo::new(false);
         if self.parties.len() == 1 {
             return self.qualified(&Evaluation(run, &memo));
         }
@@ -204,7 +204,7 @@ impl Program {
     /// on ties, so a compact result and its later inspection always agree.
     pub fn best(&self, code: &str, verbose: bool) -> Option<Match> {
         let mut best: Option<Match> = None;
-        let memo = RouteMemo::new();
+        let memo = RouteMemo::new(verbose);
         for (index, party) in self.parties.iter().enumerate() {
             let state = Run::new(code, party);
             let run = Evaluation(&state, &memo);
@@ -295,8 +295,9 @@ mod tests {
         let rule = prog.route.as_ref().unwrap();
         let party = prog.party(0);
         let run = Run::new(&frame.next, party);
-        let memo = RouteMemo::new();
-        memo.set(rule.find_with_limit(&frame.next, party, 1))
+        let memo = RouteMemo::new(false);
+        memo.value
+            .set(rule.find_with_limit(&frame.next, party, false, 1))
             .unwrap();
         assert_eq!(
             prog.must

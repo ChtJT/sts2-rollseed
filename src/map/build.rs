@@ -3,7 +3,14 @@ use Room::*;
 
 const PRIORITY: [Room; 4] = [RestSite, Shop, Elite, Unknown];
 
-pub(super) fn standard(seed: u64, act: u8, multi: bool, asc: u8, prune: bool) -> ActMap {
+pub(super) fn standard(
+    seed: u64,
+    act: u8,
+    multi: bool,
+    asc: u8,
+    prune: bool,
+    layout: bool,
+) -> ActMap {
     let stream = ["act_1_map", "act_2_map", "act_3_map"][act as usize - 1];
     let mut rng = Stream::new(Dice::stream(seed, stream));
     let mut graph = Graph::new(16 - act - u8::from(multi));
@@ -18,9 +25,13 @@ pub(super) fn standard(seed: u64, act: u8, multi: bool, asc: u8, prune: bool) ->
             }
         }
     }
-    graph.center();
-    graph.spread();
-    graph.straighten();
+    // Coordinates do not affect edges, room types, draw order or the
+    // ordering of nodes within a row. Only skip them for existence tests.
+    if layout {
+        graph.center();
+        graph.spread();
+        graph.straighten();
+    }
     ActMap {
         act,
         kind: "StandardActMap",
