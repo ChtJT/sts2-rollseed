@@ -83,7 +83,7 @@ const S = {
   savedFilter: false,
   party: { players: ['Ironclad', 'Silent', 'Silent'], ascension: 0, picks: ['', '', ''] },
   tree: null,
-  settings: { limit: 10, budget: 100000, workers: 0, start: '' },
+  settings: { limit: 10, budget: 100000, workers: 0, start: '', auto: null },
   code: EXAMPLE,
   run: null,        // 当前或上一次搜索
   inspected: null,  // 单种分析结果
@@ -387,10 +387,11 @@ function evaluate(n, s, seat = -1, bound = false) {
 // encounter. Use the actual query scope for each highlighted result.
 function highlights(root, run) {
   const byId = new Map();
+  let groupIndex = 0;
   function collect(rule, seats = null, excluded = false) {
     if (!rule) return;
     if (rule.children) {
-      if (rule.kind === 'players') seats = evaluateSafe(rule, run)?.seats || [];
+      if (rule.kind === 'players') seats = run.compact ? run.groups?.[groupIndex++] || [] : evaluateSafe(rule, run)?.seats || [];
       for (const child of rule.children) collect(child, seats, excluded !== (rule.kind === 'not'));
     } else if (!excluded) {
       if (!byId.has(rule.value)) byId.set(rule.value, []);
@@ -416,7 +417,7 @@ async function apiError(res) {
   if (res.status === 409 && msg.startsWith('请求失败')) msg = '已有搜索在进行，请稍后再试。';
   if (res.status === 429 && msg.startsWith('请求失败')) msg = '当前请求过多，请稍后再试。';
   if ([502, 503, 504].includes(res.status) && msg.startsWith('请求失败')) msg = '计算服务暂时不可用，请稍后再试。';
-  return new Error(msg);
+  return Object.assign(new Error(msg), {status:res.status, retryAfterMs:SpireSearch.retryAfter(res.headers.get('Retry-After'))});
 }
 async function post(url, body, signal) {
   const res = await fetch(url, { method: 'POST', headers: POST, body: JSON.stringify(body), signal });
@@ -728,9 +729,15 @@ function readSettings() {
   st.budget = clamp(int($('#budget').value, 100000), 1, cat.service?.max_budget || 100000000);
   st.workers = cat.service ? 0 : clamp(int($('#workers').value, 0), 0, cat.workers || 1);
   st.start = $('#start').value.trim();
+  st.auto = !!cat.service?.auto_ms && $('#autoSearch').checked;
   $('#limit').value = st.limit; $('#budget').value = st.budget;
   const mode = cat.service ? '服务端计算' : st.workers ? st.workers + ' 线程' : '自动线程';
-  $('#settingsText').textContent = `${st.limit} 个 · 扫描 ${wan(st.budget)} · ${mode}`;
+  $('#settingsText').textContent = st.auto ? `${st.limit} 个 · 自动续搜 · 最多 10 分钟` : `${st.limit} 个 · 扫描 ${wan(st.budget)} · ${mode}`;
+  if (cat.service?.auto_ms) {
+    const {slice_cpu_ms, slice_wall_ms} = cat.service;
+    $('#serviceLimits').textContent = `每段最多扫描 ${wan(st.budget)} 颗，计算预算为 ${slice_cpu_ms/1000} 个 CPU 秒，最长约 ${slice_wall_ms/1000} 秒。` +
+      (st.auto ? '按实测速率粗估下一颗的等待时间，预计超过 10 分钟时暂停并保留断点。' : '只搜一段，结束后可从断点继续。');
+  }
   saveDraft();
 }
 function blocking() {
@@ -747,60 +754,79 @@ async function startSearch(resume) {
   try { start = resume ? S.run.next : normalizeSeed(S.settings.start, true); }
   catch (e) { toast(e.message, true); return; }
   const query = { party: partyBody(), filter: serialize(S.tree), start, limit: S.settings.limit, budget: S.settings.budget, workers: S.settings.workers };
+  if (cat.service && cat.compact_search) query.compact = true;
   const prev = resume ? S.run : null;
   S.run = {
     query, version: S.version, tree: clone(S.tree), party: clone(S.party),
     results: prev ? prev.results : [], base: prev ? { scanned: prev.scanned, found: prev.found, ms: prev.ms } : { scanned: 0, found: 0, ms: 0 },
     origin: prev ? prev.origin : '', start, next: start, scanned: prev ? prev.scanned : 0, found: prev ? prev.found : 0, ms: prev ? prev.ms : 0,
-    session: { scanned: 0, budget: S.settings.budget, found: 0, limit: S.settings.limit },
+    session: SpireSearch.create(query, cat.service, S.settings.auto),
     status: 'running', message: '', rounds: prev ? prev.rounds + 1 : 1
   };
-  controller = new AbortController();
+  const run = S.run, ses = run.session;
+  const active = new AbortController();
+  controller = active;
   renderOutput(); updateActions();
-  const run = S.run;
-  try {
-    const res = await post('/api/search', query, controller.signal);
-    const reader = res.body.getReader(), dec = new TextDecoder();
-    let buf = '';
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let i;
-      while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (line) step(run, JSON.parse(line)); }
+  const refresh = (rows = []) => {
+    run.origin ||= ses.start;
+    run.next = ses.next;
+    run.scanned = run.base.scanned + ses.scanned;
+    run.found = run.base.found + ses.found;
+    run.ms = run.base.ms + ses.elapsed;
+    if (rows.length) {
+      const list = $('#results');
+      for (const r of rows) { run.results.push(r); if (list) list.append(resultCard(r, run)); }
+      $('#noResults')?.remove();
     }
-    if (buf.trim()) step(run, JSON.parse(buf));
-    if (run.status === 'running') { run.status = 'stopped'; run.message = '连接已结束，可从断点继续搜索。'; }
+    updateProgress();
+  };
+  const timer = ses.autoMs && setTimeout(() => {
+    ses.reason = 'timeout';
+    if (ses.scanned && !ses.found) ses.tier = 'gpu_reserved';
+    active.abort();
+  }, ses.autoMs);
+  const ticker = setInterval(() => { SpireSearch.tick(ses); refresh(); }, 1000);
+  try {
+    await SpireSearch.execute(query, ses, {
+      signal:active.signal, request:(body, signal) => post('/api/search', body, signal), update:refresh
+    });
+    run.status = ['limit','budget'].includes(ses.reason) ? 'done' : 'stopped';
   } catch (e) {
-    if (e.name === 'AbortError') { run.status = 'stopped'; run.message = '已停止，可从断点继续搜索。'; }
-    else { run.status = run.session.scanned ? 'stopped' : 'error'; run.message = e.message || '搜索失败。'; if (!run.session.scanned) run.next = prev ? prev.next : ''; }
+    if (e.name === 'AbortError') {
+      run.status = 'stopped';
+      run.message = run.next ? '已停止，可从断点继续搜索。' : '已停止。';
+    } else {
+      run.status = ses.scanned ? 'stopped' : 'error';
+      run.message = e.message || '搜索失败。';
+      if (!ses.scanned && !prev && !ses.start) run.next = '';
+    }
   } finally {
+    clearTimeout(timer);
+    clearInterval(ticker);
+    SpireSearch.tick(ses);
+    ses.waiting = '';
+    const reasons = {
+      estimate: '粗估下一颗要等 10 分钟以上。',
+      timeout: run.next ? '本轮已用满 10 分钟，可从断点继续。' : '连接超时，未收到搜索进度。',
+      cpu_slice: '本段计算预算已用完，可从断点继续。',
+      wall_slice: '本段已到时间上限，可从断点继续。'
+    };
+    if (reasons[ses.reason]) run.message = reasons[ses.reason];
     controller = null;
-    if ($('#noResults') && run.status !== 'running') $('#noResults').textContent = run.message || '本次扫描范围内没有命中。可放宽条件或继续搜索。';
-    updateProgress(); updateActions();
-    if (run.status === 'done') toast(run.found ? `搜索完成，共找到 ${run.found} 个种子。` : '搜索完成，未找到符合条件的种子。');
+    if ($('#noResults')) $('#noResults').textContent = run.status === 'error' ? '请求未完成，请检查上方提示。' :
+      '本次扫描范围内没有命中。可放宽条件或继续搜索。';
+    refresh(); updateActions();
+    if (run.status === 'done') toast(run.found ? '搜索完成，共找到 ' + run.found + ' 个种子。' : '搜索完成，未找到符合条件的种子。');
     else if (run.status === 'error') toast(run.message, true);
   }
 }
-function step(run, p) {
-  if (p.error) throw new Error(p.error);
-  if (p.version !== run.version || p.results?.some(r => r.version !== run.version)) {
-    controller?.abort();
-    throw new Error('搜索返回了其他版本的结果，已停止。');
-  }
-  if (!run.origin) run.origin = p.start;
-  run.start = p.start; run.next = p.next;
-  run.session.scanned = p.scanned; run.session.found = p.found;
-  run.scanned = run.base.scanned + p.scanned; run.found = run.base.found + p.found; run.ms = run.base.ms + p.milliseconds;
-  if (p.results?.length) {
-    const list = $('#results');
-    for (const r of p.results) { run.results.push(r); if (list && S.run === run && S.page === 'search') list.append(resultCard(r, run)); }
-    $('#noResults')?.remove();
-  }
-  if (p.done) run.status = 'done';
-  const msg = $('#noResults');
-  if (msg && p.done) msg.textContent = '本次扫描范围内没有命中。可放宽条件或继续搜索。';
-  updateProgress();
+function etaText(ms) {
+  if (ms < 1000) return '不到 1 秒';
+  if (ms < 60000) return '约 ' + Math.ceil(ms/1000) + ' 秒';
+  if (ms < 3600000) return '约 ' + Math.ceil(ms/60000) + ' 分钟';
+  if (ms < 86400000) return '约 ' + Math.ceil(ms/3600000) + ' 小时';
+  if (ms < 30 * 86400000) return '约 ' + Math.ceil(ms/86400000) + ' 天';
+  return '超过 30 天';
 }
 function stopSearch() { controller?.abort(); }
 
@@ -837,23 +863,39 @@ function progressPanel(run) {
         h('button', { id: 'pCopy', class: 'text', text: '复制全部种子', onclick: () => copy(run.results.map(r => r.seed).join('\n'), `已复制 ${run.results.length} 个种子`) }))),
     h('div', { class: 'bar' }, h('i', { id: 'pBar' })),
     h('dl', { class: 'stats' },
-      stat('已扫描', 'pScanned'), stat('命中', 'pFound'), stat('速度', 'pSpeed'), stat('用时', 'pTime'), stat('起点', 'pStart'), stat('断点', 'pNext')));
+      stat('已扫描', 'pScanned'), stat('命中', 'pFound'), stat('速度', 'pSpeed'), stat('用时', 'pTime'), stat('起点', 'pStart'), stat('断点', 'pNext')),
+    h('p', { id: 'pEstimate', hidden:true }),
+    h('p', { id: 'tierNotice', role:'status', hidden:true }));
 }
 const stat = (t, id) => h('div', {}, h('dt', { text: t }), h('dd', { id }));
 function updateProgress() {
   const run = S.run;
   if (!run || !$('#progress')) return;
   const ses = run.session;
-  const ratio = Math.max(ses.scanned / ses.budget, ses.found / ses.limit);
+  const ratio = Math.max(ses.autoMs ? ses.elapsed / ses.autoMs : ses.scanned / ses.budget, ses.found / ses.limit);
   $('#pBar').style.setProperty('width', `${clamp(ratio * 100, run.status === 'running' ? 1.5 : 0, 100)}%`);
   $('#progress').dataset.status = run.status;
   const label = { running: '正在搜索…', done: '搜索完成', stopped: '已暂停', error: '搜索失败' }[run.status];
   $('#pStatus').textContent = label + (run.rounds > 1 ? ` · 第 ${run.rounds} 轮` : '');
-  $('#pMsg').textContent = run.message || (run.status === 'running' ? `本轮目标 ${ses.limit} 个 · 上限 ${wan(ses.budget)}` : '');
+  const range = ses.autoMs ? `自动续搜 · 第 ${Math.max(1,ses.slices)} 段` : `上限 ${wan(ses.budget)}`;
+  $('#pMsg').textContent = ses.waiting || run.message || (run.status === 'running' ? `本轮目标 ${ses.limit} 个 · ${range}` : '');
+  const estimate = $('#pEstimate'), notice = $('#tierNotice');
+  estimate.hidden = !ses.autoMs || (run.status !== 'running' && ses.tier !== 'gpu_reserved');
+  if (!estimate.hidden) {
+    const remaining = Math.max(0, Math.ceil((ses.autoMs-ses.elapsed)/1000));
+    const next = ses.eta == null ? '正在测量搜索速度' : '粗估下一颗需要' + etaText(ses.eta);
+    estimate.textContent = run.status === 'running'
+      ? next + ' · 本轮剩余 ' + Math.floor(remaining/60) + ' 分 ' + remaining%60 + ' 秒'
+      : next;
+  }
+  notice.hidden = ses.tier !== 'gpu_reserved';
+  if (!notice.hidden) notice.textContent = 'GPU 加速为预留功能，当前未接入。' + (run.next ? '断点已保留。' : '') +
+    '可扩大位置范围、减少必须同时满足的条件，或手动继续 CPU 搜索。';
   $('#pScanned').textContent = fmt(run.scanned);
   $('#pFound').textContent = fmt(run.found);
   $('#pSpeed').textContent = run.ms > 0 ? `${fmt(Math.round(run.scanned / run.ms * 1000))}/秒` : '—';
-  $('#pTime').textContent = run.ms < 1000 ? run.ms + ' 毫秒' : (run.ms / 1000).toFixed(1) + ' 秒';
+  $('#pTime').textContent = run.ms < 1000 ? run.ms + ' 毫秒' : run.ms < 60000 ? (run.ms / 1000).toFixed(1) + ' 秒' :
+    Math.floor(run.ms/60000) + ' 分 ' + Math.floor(run.ms/1000 % 60) + ' 秒';
   $('#pStart').textContent = run.origin || run.start || '—';
   $('#pNext').textContent = run.next || '—';
   $('#pStop').hidden = run.status !== 'running';
@@ -885,7 +927,7 @@ function updateActions() {
 function resultCard(r, ctx) {
   const match = highlights(ctx.tree, r);
   const acts = r.acts || [];
-  const ev = evaluateSafe(ctx.tree, r);
+  const ev = r.compact ? { ok: true } : evaluateSafe(ctx.tree, r);
   return h('article', { class: 'result' },
     h('div', { class: 'rhead' },
       h('button', { class: 'seed', title: '复制种子', text: r.seed, onclick: () => copy(r.seed, `已复制 ${r.seed}`) }),
@@ -927,7 +969,36 @@ function saveButton(r, party) {
 
 /* ───────── 详情 ───────── */
 let lastTab = 'overview';
-function openDetail(r, ctx) { modal(`种子 ${r.seed}`, detailView(r, ctx), true); }
+const expanded = new WeakMap();
+async function openDetail(r, ctx) {
+  const title = `种子 ${r.seed}`;
+  if (!r.compact || expanded.has(r)) return modal(title, detailView(expanded.get(r) || r, ctx), true);
+  const pending = h('div', { class: 'empty', text: '正在读取完整奖励和路线…' });
+  const dialog = modal(title, pending, true);
+  const request = new AbortController();
+  const cancel = () => request.abort();
+  dialog.addEventListener('close', cancel, { once: true });
+  try {
+    const party = partyBody(ctx.party);
+    const response = await post('/api/inspect', { seed: r.seed, party }, request.signal);
+    const full = await response.json();
+    if (!dialog.open || !pending.isConnected) return;
+    if (full.compact || full.seed !== r.seed || full.version !== r.version || full.version !== party.version ||
+        full.players?.length !== party.players.length || full.players.some((p, i) => p.hero !== party.players[i])) {
+      throw new Error('详情与原种子、队伍或版本不一致，请重新分析。');
+    }
+    const content = detailView(full, ctx);
+    expanded.set(r, full);
+    modal(title, content, true);
+  } catch (e) {
+    if (e.name !== 'AbortError' && dialog.open && pending.isConnected) {
+      pending.replaceChildren(h('p', { text: e.message || '读取详情失败。' }),
+        h('button', { text: '重试', onclick: () => openDetail(r, ctx) }));
+    }
+  } finally {
+    dialog.removeEventListener('close', cancel);
+  }
+}
 function shareText(r, party) {
   const lines = [
     `塔镜 SpireLens`,
@@ -1220,7 +1291,7 @@ function renderLibrary() {
           h('button', { class: 'icon ghost', 'aria-label': '删除', title: '删除', text: '×', onclick: () => {
             store.set('saved', savedList().filter(x => x.key !== item.key)); updateSavedCount(); renderLibrary(); toast('已删除');
           } }))),
-      !same ? h('p', { class: 'err', text: `该收藏属于 ${versionText(item.version)}，当前为 ${S.version}。详情显示收藏时的结果；重新分析会先切换版本。` }) : null,
+      !same ? h('p', { class: 'err', text: `该收藏属于 ${versionText(item.version)}，当前为 ${S.version}。详情按收藏版本显示，重新分析会先切换版本。` }) : null,
       item.result ? h('div', { class: 'seats' }, item.result.players.map((p, i) => h('div', { class: 'seatline' }, h('span', { class: 'badge', text: `P${i + 1}` }), h('b', { text: name(p.hero) }),
         h('span', { class: 'offer' }, p.offer.map((o, k) => h('span', { class: 'relic' + (k === 2 ? ' cost' : ''), text: name(o) })))))) : null,
       h('input', { class: 'note', placeholder: '添加备注…', value: item.note || '', maxlength: 200, onchange: e => {
@@ -1348,6 +1419,9 @@ function openHelp() {
       h('li', { text: '“同一人满足”要求同一位玩家同时满足组内全部个人条件，并可设定“至少 N 人”。组内条件不再选择席位。' }),
       h('li', { text: '个人条件可指定任一人、全员或某个席位；地图、首领、事件等全队条件对整局生效。' }),
       h('li', { text: '可从断点继续搜索。更改队伍或条件后需重新搜索。' })),
+    ...(cat.service?.auto_ms ? [h('h4', { text:'在线自动续搜' }),
+      h('p', {text:'每轮最多 10 分钟。找到目标数量、预计下一颗超过 10 分钟或达到时间上限时结束本轮。可随时停止，保留本页即可从断点继续。断线与限流会自动重试最多 4 次。'}),
+      h('p', {text:'首颗耗时按卡池、席位和条件组合的概率粗估，命中后改用本轮实测。条件可能相关，实际等待时间会有差异。关闭自动续搜可只扫描一段。'})] : []),
     h('h4', { text: '位置范围' }),
     h('p', { text: '“第 a–b”包含首尾。战斗奖励指前 3 场普通战。首店条件按商品栏位查，卡牌 1–2 为攻击、3–4 为技能、5 为能力、6–7 为无色。商店第 3 栏遗物按实际访问次数查。遗物袋、事件、精英和普通战分别按对应队列中的位置查。' }),
     h('h4', { text: '规则版本' }),
@@ -1419,9 +1493,15 @@ async function switchVersion(v, opts = {}) {
       adjusted.push('P' + (i+1) + ' 的' + name(x) + '不可用，已改为' + name(hs[0]));
       return hs[0];
     });
-    if (carry.party.card_unlocks) adjusted.push('该版本按全解锁计算');
-    if (carry.party.shop_after != null) adjusted.push('该版本暂不提供首店库存');
     S.party = { version: S.version, players, ascension: carry.party.ascension, picks: players.map((_, i) => carry.party.picks?.[i] || '') };
+    if (carry.party.card_unlocks) {
+      if (cat.data.card_unlocks) S.party.card_unlocks = [...carry.party.card_unlocks];
+      else adjusted.push('该版本按全解锁计算');
+    }
+    if (carry.party.shop_after != null) {
+      if (cat.data.merchant) S.party.shop_after = carry.party.shop_after;
+      else adjusted.push('该版本暂不提供首店库存');
+    }
     S.tree = carry.tree; carried = true;
   }
   S.run = null; S.inspected = null; lastTab = 'overview';
@@ -1451,6 +1531,8 @@ function renderVersion() {
     h('span', { class: 'dot' + (beta ? ' beta' : '') }),
     h('span', { text: `当前规则 · ${versionText(S.version)}` }),
     ...(cat.service ? [h('span', { class: 'tag', text: '服务端计算' })] : []),
+    ...(!cat.data.merchant ? [h('span', {class:'warn',text:'此版本缺少实测，首店全库存、具体药水、金币与卡牌解锁暂未开放。'})] :
+      cat.service && !d ? [h('span', {class:'hint', text:'请核对游戏版本，主线与 Beta 的结果不同。'})] : []),
     ...(mismatch ? [h('span', { class: 'warn', text: ` · ${mismatch}` })] : []),
     h('button', { class: 'text', text: '切换版本', onclick: openVersions }));
 }
@@ -1578,10 +1660,16 @@ function bind() {
     $('#budget').max = String(limits.max_budget);
     $('#workers').replaceChildren(h('option', { value: '0', text: '服务端分配' }));
     $('#workers').disabled = true;
+    if (limits.auto_ms) {
+      $('#autoRow').hidden = false;
+      $('#autoSearch').checked = S.settings.auto !== false;
+      $('#budgetLabel').textContent = '每段扫描上限';
+      if (S.settings.auto == null && S.settings.budget === 100000) $('#budget').value = limits.max_budget;
+    }
     $('#serviceLimits').textContent = `每次最多扫描 ${wan(limits.max_budget)} 颗，返回 ${limits.max_results} 条结果。达到上限后可继续搜索。`;
     $('#serviceLimits').hidden = false;
   }
-  ['limit', 'budget', 'workers', 'start'].forEach(id => $('#' + id).addEventListener('change', readSettings));
+  ['limit', 'budget', 'workers', 'start', 'autoSearch'].forEach(id => $('#' + id).addEventListener('change', readSettings));
   $('#code').value = S.code;
   $('#code').addEventListener('keydown', e => { if (e.key === 'Enter') inspect(); });
   $('#code').addEventListener('change', e => { S.code = e.target.value.trim().toUpperCase(); saveDraft(); });
@@ -1599,6 +1687,7 @@ function bind() {
   $('#close').addEventListener('click', closeModal);
   $('#modal').addEventListener('click', e => { if (e.target === e.currentTarget) closeModal(); });
   window.addEventListener('beforeunload', e => { if (controller) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('pagehide', stopSearch);
   $('#version').addEventListener('click', openVersions);
   $('#checkHistory').addEventListener('click', openHistory);
   readSettings();

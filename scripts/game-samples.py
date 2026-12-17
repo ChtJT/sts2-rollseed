@@ -22,10 +22,10 @@ def observations(path):
         yield from doc.get("samples", [doc])
 
 
-def record(sample):
+def record(sample, expected=("v0.113.1", "d09d48e5")):
     meta = sample["version"]
-    if (meta["release_version"], meta["release_commit"]) != ("v0.113.1", "d09d48e5"):
-        raise ValueError("Expected game v0.113.1 / d09d48e5")
+    if (meta["release_version"], meta["release_commit"]) != expected:
+        raise ValueError(f"Expected game {expected}")
     people = sample["players"]
     if any(p["unlock_mode"] != "all" for p in people):
         return None
@@ -115,18 +115,114 @@ def merchant(sample):
             choices or "-" * len(first), digest)
 
 
+def audit115(directory, kind):
+    """Convert only synthetic public-API v0.115.0 observations to fingerprints."""
+    version = ("v0.115.0", "5b7e59a8")
+
+    def read(name):
+        doc = json.loads((directory / (name + "_v1150.json")).read_text(encoding="utf-8-sig"))
+        stamp = doc["version"]
+        if (stamp["release_version"], stamp["release_commit"]) != version:
+            raise ValueError(f"Expected game {version}")
+        return doc
+
+    def sha(parts, normalize=False):
+        data = "".join(str(x) + "\n" for x in parts)
+        if normalize:
+            data = data.replace("_", "").lower()
+        return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+    if kind == "game":
+        for sample in read("suite")["samples"]:
+            yield record(sample, version)
+        return
+    if kind == "rewards":
+        for sample in read("combat_rewards")["exp6_multi_seed_baseline_catalog"]:
+            seats = sample["neow_actions"]
+            assert len(sample["fights"]) == 3
+            assert all(p["before_pick"]["rewards_counter"] == p["after_pick"]["rewards_counter"] == 0
+                       and not p["selection_log"] for p in seats)
+            parts = ["-"] * len(seats)
+            for fight in sample["fights"]:
+                assert len(fight["players"]) == len(seats)
+                for p in fight["players"]:
+                    parts.extend([p["gold"], (p.get("potion") or {}).get("type_name", "-")])
+                    parts.extend(c["type_name"] for c in p["cards"])
+            yield (sample["effective_seed"], ",".join(p["character"].title() for p in seats),
+                   sample["ascension"], "-" * len(seats), sha(parts))
+        return
+    if kind == "choices":
+        # Only successful, offered choices. The separate forced relic matrix
+        # contains failures even when it includes later combat data.
+        matrix = read("combat_rewards")["exp7_common_neow_picks_impact"]
+        for i, option in enumerate(matrix["offered_neow_options_2p_v1131_test2"]):
+            if not option["success"]:
+                continue
+            parts = [option["applied_relic"]]
+            for battle in option["fights"]:
+                parts.extend([battle["gold"], battle.get("potion", "-"), *battle["cards"]])
+            yield "V1131TEST2", "Fool,Fool", 1, i, sha(parts, True)
+        return
+    audit = read("merchant_audit")
+    if kind == "merchant":
+        for sample in audit["merchant_samples"]:
+            players = sample["players"]
+            parts = []
+            for seat, p in enumerate(players):
+                assert seat == p["seat_index"] and p["shops_rng_before"] == 0
+                for key in ["character_cards", "colorless_cards", "relics", "potions"]:
+                    for item in p[key]:
+                        parts.extend([item["type"], item["cost"], int(item.get("on_sale", False))])
+                parts.append(p["removal_cost"])
+            yield (sample["effective_seed"], ",".join(p["character"].title() for p in players),
+                   sample["ascension"], "3"*len(players), sample["shop_after"], "-"*len(players), sha(parts))
+        return
+    pools = read("pool_audit")
+    tiers = ("Common", "Uncommon", "Rare")
+    types = {k.replace("_", ""): v for k,v in audit["card_types_flat"].items()}
+    for hero in pools["characters"]:
+        key = hero["character"]
+        parts = []
+        for n in [1, 2]:
+            for tier in tiers:
+                if "full_ordered_pool" in hero:
+                    cards = hero["full_ordered_pool"][f"possible_{n}p_by_rarity"][tier]
+                else:
+                    # Only Fool has an ordered public-API reward dump. Other
+                    # character audits give membership, rarity and card type.
+                    cards = sorted(c["id"].replace("_", "") for c in audit["card_types_by_character"][key]
+                                   if c["rarity"] == tier and (n == 2 or c["mp_constraint"] == "None"))
+                for card in cards:
+                    parts.extend([tier, card, types[card.replace("_", "")]])
+        for group in audit["card_unlocks_by_character"][key]["epochs"]:
+            parts.extend(sorted(c["id"].replace("_", "") for c in group["cards"]))
+        potions = hero["potions"]
+        assert potions["options_1p_equals_2p_exact_order"]
+        rarity = {p["id"]:p["rarity"] for p in potions["char_potions"] + pools["shared_potion_pool"]["entries"]}
+        for tier in tiers:
+            parts.extend(p for p in potions["options_1p_order"] if rarity[p] == tier)
+        yield key.title(), sha(parts, True)
+    neutral = audit["colorless_pools"]
+    parts = [item for scope in ("solo","multi") for tier in tiers[1:] for item in neutral[scope][tier]]
+    parts.extend(sorted(r["id"].replace("_", "") for r in audit["shop_excluded_relics"]["shared"]))
+    yield "Shared", sha(parts, True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", nargs="+", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--rewards", action="store_true", help="Use compact post-choice game observations")
     mode.add_argument("--merchant", action="store_true", help="Use compact merchant game observations")
+    mode.add_argument("--audit115", choices=("game","rewards","merchant","catalog","choices"),
+                      help="Use a directory containing v0.115.0 public-API audit files")
     args = parser.parse_args()
     rows = {}
     for path in args.inputs:
-        for sample in observations(path):
+        source = audit115(path, args.audit115) if args.audit115 else observations(path)
+        for sample in source:
             project = merchant if args.merchant else rewards if args.rewards else record
-            result = project(sample)
+            result = sample if args.audit115 else project(sample)
             if result:
                 *key, digest = result
                 previous = rows.setdefault(tuple(key), digest)

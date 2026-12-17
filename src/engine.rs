@@ -41,7 +41,7 @@ fn opening(personal: u64, party: &Party) -> Offer {
     [pool[0], pool[1], curse]
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, PartialEq)]
 pub struct Battle {
     pub potion: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,7 +82,12 @@ fn reward_cost(pick: &str, hero: &str) -> usize {
 
 // Three consecutive ordinary encounters. Each prior card in a bundle is removed
 // before the next index is sampled. Upgrade rolls consume draws even in Act 1.
-fn rewards(personal: u64, party: &Party, seat: usize, granted: &[Id]) -> [Battle; 3] {
+fn rewards<const N: usize>(
+    personal: u64,
+    party: &Party,
+    seat: usize,
+    granted: &[Id],
+) -> [Battle; N] {
     let hero = &party.players[seat];
     let pool = party.cards(seat);
     let tiers = TIERS.map(|t| &pool[t]);
@@ -273,57 +278,78 @@ fn first(seed: u64) -> Id {
     ["Overgrowth", "Underdocks"][Dice::stream(seed, "act_selection").index(2)]
 }
 
-fn world(seed: u64, party: &Party) -> [Act; 3] {
-    let data = party.version.data();
+fn world_start(seed: u64, party: &Party) -> (Dice, [usize; 3]) {
     let mut rng = upfront(seed, party.players.len(), party.version);
     if party.version.split_shuffle() {
         rng.draw(); // shuffle the single shared ancient before distribution
     }
     let second = rng.index(2) == 1;
     let third = rng.index(2) == 1 && !second;
-    let maps = [first(seed), "Hive", "Glory"];
-    std::array::from_fn(|i| {
-        let map = maps[i];
-        let region = &data.maps[map];
-        let mut events = shuffled(party.version, &mut rng, &region.events);
-        events.remove(0); // The ancient room consumes the initial position.
-        let total = if party.multi() { 14 } else { 15 };
-        let weak = if i == 0 { 3 } else { 2 };
-        let mut enemies = Vec::with_capacity(total - i);
-        encounters(data, &mut rng, &mut enemies, &region.weak, weak);
-        encounters(
-            data,
-            &mut rng,
-            &mut enemies,
-            &region.normal,
-            total - i - weak,
+    (rng, [1, 3 + second as usize, 3 + third as usize])
+}
+
+fn events(version: Version, rng: &mut Dice, region: &'static Region) -> Vec<Id> {
+    let mut order = shuffled(version, rng, &region.events);
+    order.remove(0); // The ancient room consumes the initial position.
+    order
+}
+
+struct Stage {
+    act: Act,
+    next: Dice,
+    ancient_counts: [usize; 3],
+}
+
+fn generate_act(
+    map: Id,
+    i: usize,
+    party: &Party,
+    mut rng: Dice,
+    ancient_counts: [usize; 3],
+) -> Stage {
+    let data = party.version.data();
+    let region = &data.maps[map];
+    let events = events(party.version, &mut rng, region);
+    let total = if party.multi() { 14 } else { 15 };
+    let weak = if i == 0 { 3 } else { 2 };
+    let mut enemies = Vec::with_capacity(total - i);
+    encounters(data, &mut rng, &mut enemies, &region.weak, weak);
+    encounters(
+        data,
+        &mut rng,
+        &mut enemies,
+        &region.normal,
+        total - i - weak,
+    );
+    let mut elites = Vec::with_capacity(15);
+    encounters(data, &mut rng, &mut elites, &region.elite, 15);
+    let first = &region.boss[rng.index(region.boss.len())];
+    let mut bosses = vec![first.as_str()];
+    let ancient = ANCIENTS[i][rng.index(ancient_counts[i])];
+    if i == 2 && party.ascension == 10 {
+        let k = rng.index(region.boss.len() - 1);
+        bosses.push(
+            region
+                .boss
+                .iter()
+                .filter(|x| *x != first)
+                .nth(k)
+                .unwrap()
+                .as_str(),
         );
-        let mut elites = Vec::with_capacity(15);
-        encounters(data, &mut rng, &mut elites, &region.elite, 15);
-        let first = &region.boss[rng.index(region.boss.len())];
-        let mut bosses = vec![first.as_str()];
-        let ancient = ANCIENTS[i][rng.index([1, 3 + second as usize, 3 + third as usize][i])];
-        if i == 2 && party.ascension == 10 {
-            let k = rng.index(region.boss.len() - 1);
-            bosses.push(
-                region
-                    .boss
-                    .iter()
-                    .filter(|x| *x != first)
-                    .nth(k)
-                    .unwrap()
-                    .as_str(),
-            );
-        }
-        Act {
+    }
+    Stage {
+        act: Act {
             map,
             bosses,
             ancient,
             events,
             enemies,
             elites,
-        }
-    })
+        },
+        next: rng,
+        ancient_counts,
+    }
 }
 
 /// Lazily compute only the streams required by a filter. Each seed belongs to
@@ -336,8 +362,10 @@ pub struct Run<'a> {
     capsules: [OnceCell<Vec<Id>>; SIMULATED_SEATS],
     battles: [OnceCell<[Battle; 3]>; SIMULATED_SEATS],
     inventories: [OnceCell<Bags>; SIMULATED_SEATS],
-    shops: [OnceCell<Inventory>; SIMULATED_SEATS],
-    acts: OnceCell<[Act; 3]>,
+    shops: [merchant::Shelves; SIMULATED_SEATS],
+    shop_orders: [OnceCell<Vec<Id>>; SIMULATED_SEATS],
+    event_queues: [OnceCell<Vec<Id>>; 3],
+    stages: [OnceCell<Stage>; 3],
     chests: OnceCell<[Vec<Id>; 3]>,
 }
 impl<'a> Run<'a> {
@@ -352,15 +380,52 @@ impl<'a> Run<'a> {
             battles: Default::default(),
             inventories: Default::default(),
             shops: Default::default(),
-            acts: OnceCell::new(),
+            shop_orders: Default::default(),
+            event_queues: Default::default(),
+            stages: Default::default(),
             chests: OnceCell::new(),
         }
     }
     pub fn map(&self) -> Id {
         first(self.seed)
     }
-    pub fn acts(&self) -> &[Act; 3] {
-        self.acts.get_or_init(|| world(self.seed, self.party))
+    fn region(&self, index: usize) -> Id {
+        match index {
+            0 => self.map(),
+            1 => "Hive",
+            _ => "Glory",
+        }
+    }
+    fn before_act(&self, index: usize) -> (Dice, [usize; 3]) {
+        if index == 0 {
+            world_start(self.seed, self.party)
+        } else {
+            let prev = self.stage(index - 1);
+            (prev.next.clone(), prev.ancient_counts)
+        }
+    }
+    fn stage(&self, index: usize) -> &Stage {
+        self.stages[index].get_or_init(|| {
+            let (rng, counts) = self.before_act(index);
+            generate_act(self.region(index), index, self.party, rng, counts)
+        })
+    }
+    pub(crate) fn act(&self, number: usize) -> &Act {
+        &self.stage(number - 1).act
+    }
+    pub fn acts(&self) -> [&Act; 3] {
+        std::array::from_fn(|i| self.act(i + 1))
+    }
+    pub(crate) fn events(&self, act: usize) -> &[Id] {
+        let i = act - 1;
+        if let Some(stage) = self.stages[i].get() {
+            return &stage.act.events;
+        }
+        self.event_queues[i].get_or_init(|| {
+            let (mut rng, _) = self.before_act(i);
+            let version = self.party.version;
+            events(version, &mut rng, &version.data().maps[self.region(i)])
+        })
     }
     pub fn chests(&self) -> &[Vec<Id>; 3] {
         self.chests.get_or_init(|| chests(self.seed, self.party))
@@ -369,13 +434,32 @@ impl<'a> Run<'a> {
         self.offers[i].get_or_init(|| opening(self.seed.wrapping_add(i as u64), self.party))
     }
     pub fn fights(&self, i: usize) -> &[Battle; 3] {
-        self.battles[i].get_or_init(|| {
-            let actual = match self.party.pick(i) {
-                "small_capsule" | "large_capsule" => self.capsule(i),
-                _ => &[],
-            };
-            rewards(self.seed.wrapping_add(i as u64), self.party, i, actual)
-        })
+        self.battles[i].get_or_init(|| self.reward_prefix(i))
+    }
+    fn reward_prefix<const N: usize>(&self, i: usize) -> [Battle; N] {
+        let actual = match self.party.pick(i) {
+            "small_capsule" | "large_capsule" => self.capsule(i),
+            _ => &[],
+        };
+        rewards(self.seed.wrapping_add(i as u64), self.party, i, actual)
+    }
+    /// Only simulate the requested encounters. A later, longer query starts
+    /// at the same immutable seed, so earlier predicates cannot consume RNG.
+    pub(crate) fn with_fights<T>(
+        &self,
+        i: usize,
+        count: usize,
+        f: impl FnOnce(&[Battle]) -> T,
+    ) -> T {
+        if let Some(all) = self.battles[i].get() {
+            return f(&all[..count]);
+        }
+        match count {
+            1 => f(&self.reward_prefix::<1>(i)),
+            2 => f(&self.reward_prefix::<2>(i)),
+            3 => f(self.fights(i)),
+            _ => unreachable!("checked fight count"),
+        }
     }
     /// Preview only. Observing an offered capsule must never advance the
     /// actual reward stream or consume the player's initial relic bag.
@@ -407,6 +491,20 @@ impl<'a> Run<'a> {
     }
     pub fn bags(&self, i: usize) -> &Bags {
         self.inventories[i].get_or_init(|| inventory(self.seed, self.party, i))
+    }
+    pub(crate) fn shop_order(&self, i: usize) -> &[Id] {
+        if !self.party.version.split_shuffle() || self.inventories[i].get().is_some() {
+            return &self.bags(i)["Shop"];
+        }
+        self.shop_orders[i].get_or_init(|| {
+            let version = self.party.version;
+            let mut rng = upfront(self.seed, i, version);
+            rng.skip(3); // One child shuffle per non-shop rarity.
+            let deck = &version.data().roster[&self.party.players[i]];
+            let mut order = shuffled(version, &mut rng, &deck.bags["Shop"]);
+            order.reverse();
+            order
+        })
     }
     /// Independent beta shuffles mean a merchant-only query can stop each
     /// Fisher-Yates shuffle as soon as the relevant tail is known. Queries
@@ -465,12 +563,12 @@ impl<'a> Run<'a> {
             &shop[special.index(shop.len())],
         ]
     }
-    pub fn merchant(&self, i: usize) -> Option<&Inventory> {
-        let pools = self.party.version.data().merchant.as_ref()?;
-        Some(
-            self.shops[i]
-                .get_or_init(|| merchant::first(self, i, self.seed.wrapping_add(i as u64), pools)),
-        )
+    pub(crate) fn shelf(&self, i: usize, section: merchant::Section) -> &[merchant::Item] {
+        self.shops[i].items(self, i, self.seed.wrapping_add(i as u64), section)
+    }
+    pub fn merchant(&self, i: usize) -> Option<Inventory> {
+        self.party.version.data().merchant.as_ref()?;
+        Some(self.shops[i].inventory(self, i, self.seed.wrapping_add(i as u64)))
     }
     pub fn can_pick(&self) -> bool {
         self.party
@@ -478,6 +576,23 @@ impl<'a> Run<'a> {
             .iter()
             .enumerate()
             .all(|(i, p)| p.is_empty() || self.offer(i).contains(&p.as_str()))
+    }
+    pub(crate) fn preview(&self, groups: Vec<Vec<usize>>) -> serde_json::Value {
+        use serde_json::json;
+        let players: Vec<_> = self.party.players.iter().enumerate().map(|(i, hero)| {
+            json!({"hero":hero,"offer":self.offer(i),"pick":self.party.pick(i),"capsule":self.capsule(i)})
+        }).collect();
+        let acts = self.acts().each_ref().map(|a| {
+            json!({
+                "map":a.map,"bosses":a.bosses,"ancient":a.ancient
+            })
+        });
+        let mut out = json!({"version":self.party.version,"seed":self.code,"compact":true,
+            "players":players,"acts":acts,"groups":groups});
+        if self.party.players.len() > STANDARD_SEATS {
+            out["simulation"] = json!(true);
+        }
+        out
     }
     pub fn summary(&self) -> serde_json::Value {
         use serde_json::json;
@@ -505,5 +620,73 @@ impl<'a> Run<'a> {
             out["simulation"] = json!(true);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merchant::Section;
+
+    #[test]
+    fn conditional_streams_match_complete_predictions_in_any_order() {
+        for version in [Version::Main, Version::Beta113, Version::Beta115] {
+            for n in 0..256 {
+                let seed = format!("SAMPLE{n:06}");
+                let size = [1, 2, 3, 4, 8][n % 5];
+                let heroes = [
+                    "Ironclad",
+                    "Silent",
+                    "Defect",
+                    "Regent",
+                    "Necrobinder",
+                    "Fool",
+                ];
+                let count = if version == Version::Main { 5 } else { 6 };
+                let mut party = Party {
+                    version,
+                    players: (0..size)
+                        .map(|i| heroes[(n + i) % count].to_string())
+                        .collect(),
+                    ascension: (n % 11) as u8,
+                    picks: vec![],
+                    shop_after: version.detailed_rewards().then_some((n % 4) as u8),
+                    card_unlocks: if version.detailed_rewards() {
+                        (0..size).map(|i| ((n + i) % 4) as u8).collect()
+                    } else {
+                        vec![]
+                    },
+                };
+                if n % 2 == 0 {
+                    let preview = Run::new(&seed, &party);
+                    party.picks = (0..size).map(|i| preview.offer(i)[0].to_string()).collect();
+                }
+                party.check_for_simulation(true).unwrap();
+                let full = Run::new(&seed, &party);
+                let lazy = Run::new(&seed, &party);
+                assert_eq!(lazy.events(1), full.acts()[0].events);
+                for act in 1..=3 {
+                    assert_eq!(lazy.events(act), full.acts()[act - 1].events);
+                    assert!(lazy.stages[act - 1].get().is_none());
+                    assert_eq!(lazy.act(act).bosses, full.act(act).bosses);
+                    assert!(lazy.stages[act..].iter().all(|s| s.get().is_none()));
+                }
+                for i in 0..size {
+                    assert_eq!(lazy.shop_order(i), full.bags(i)["Shop"]);
+                    if version.split_shuffle() {
+                        assert!(lazy.inventories[i].get().is_none());
+                    }
+                    if let Some(shop) = full.merchant(i) {
+                        assert_eq!(lazy.shelf(i, Section::Potions), shop.potions);
+                        assert_eq!(lazy.shelf(i, Section::Relics), shop.relics);
+                        assert!(lazy.battles[i].get().is_none());
+                    }
+                    for end in [2, 1, 3] {
+                        lazy.with_fights(i, end, |f| assert_eq!(f, &full.fights(i)[..end]));
+                    }
+                }
+                assert_eq!(full.summary(), lazy.summary());
+            }
+        }
     }
 }

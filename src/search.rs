@@ -8,7 +8,31 @@ use rand::Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+pub const AUTO_MS: usize = 600_000;
+
+struct Window {
+    cpu: Duration,
+    wall: Duration,
+    used: Duration,
+    estimated: u64,
+}
+
+// Measure the worker running each chunk, never the process as a whole. Other
+// rooms, FIFO queue time and client I/O must not spend this room's CPU slice.
+fn timed<T>(enabled: bool, work: impl FnOnce() -> T) -> (T, Duration) {
+    if !enabled {
+        return (work(), Duration::ZERO);
+    }
+    let start = Instant::now();
+    let clock = cpu_time::ThreadTime::try_now().ok();
+    let value = work();
+    let cost = clock
+        .and_then(|t| t.try_elapsed().ok())
+        .unwrap_or_else(|| start.elapsed());
+    (value, cost)
+}
 
 fn default_limit() -> usize {
     10
@@ -33,6 +57,8 @@ pub struct Request {
     pub budget: usize,
     #[serde(default)]
     pub workers: usize,
+    #[serde(default)]
+    pub compact: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -47,6 +73,14 @@ pub struct Progress {
     pub milliseconds: u128,
     pub results: Vec<Value>,
     pub done: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_seeds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier_hint: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_ms: Option<u128>,
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +120,7 @@ impl Counter {
 /// at a time so even a large queue cannot multiply the CPU thread count.
 pub struct Scan {
     request: Request,
+    groups: Vec<Rule>,
     base: Counter,
     start: String,
     timer: Instant,
@@ -94,6 +129,7 @@ pub struct Scan {
     last: u128,
     slice_size: usize,
     results: Vec<Value>,
+    window: Option<Window>,
 }
 
 impl Scan {
@@ -107,10 +143,15 @@ impl Scan {
             );
         }
         q.filter.validate_for_simulation(&q.party, simulation)?;
+        let mut groups = Vec::new();
+        if q.compact {
+            q.filter.collect_groups(&mut groups);
+        }
         q.filter.prioritize();
         let base = Counter::parse(&q.start)?;
         Ok(Self {
             request: q,
+            groups,
             base,
             start: base.string(0),
             timer: Instant::now(),
@@ -119,11 +160,24 @@ impl Scan {
             last: 0,
             slice_size: 128,
             results: Vec::new(),
+            window: None,
         })
     }
 
-    fn report(&mut self, done: bool) -> Progress {
+    pub fn with_time_limits(mut self, cpu_ms: usize, wall_ms: usize) -> Self {
+        self.window = Some(Window {
+            cpu: Duration::from_millis(cpu_ms as u64),
+            wall: Duration::from_millis(wall_ms as u64),
+            used: Duration::ZERO,
+            estimated: crate::estimate::expected_seeds(&self.request.party, &self.request.filter),
+        });
+        self
+    }
+
+    fn report(&mut self, stop: Option<&'static str>) -> Progress {
         self.last = self.timer.elapsed().as_millis();
+        let done = stop.is_some();
+        let final_window = self.window.as_ref().filter(|_| done);
         Progress {
             version: self.request.party.version,
             start: self.start.clone(),
@@ -133,59 +187,111 @@ impl Scan {
             milliseconds: self.last,
             results: std::mem::take(&mut self.results),
             done,
+            stop_reason: self.window.as_ref().and(stop),
+            estimated_seeds: self
+                .window
+                .as_ref()
+                .filter(|_| done || self.scanned == 0)
+                .map(|w| w.estimated),
+            cpu_ms: final_window.map(|w| w.used.as_millis()),
+            tier_hint: final_window.map(|w| {
+                if self.found == 0
+                    && self.last * u128::from(w.estimated) > self.scanned as u128 * AUTO_MS as u128
+                {
+                    "gpu_reserved"
+                } else {
+                    "cpu"
+                }
+            }),
             simulation: self.request.party.players.len() > crate::catalog::STANDARD_SEATS,
         }
     }
 
     pub fn initial(&mut self) -> Progress {
         self.timer = Instant::now();
-        self.report(false)
+        self.report(None)
     }
 
     /// Preserve traversal order across both execution paths. The cursor
     /// always points at the first unreported seed, including on early exits.
     pub fn advance(&mut self, parallel: bool) -> Option<Progress> {
+        if self.scanned > 0
+            && self
+                .window
+                .as_ref()
+                .is_some_and(|w| self.timer.elapsed() >= w.wall)
+        {
+            return Some(self.report(Some("wall_slice")));
+        }
         let q = &self.request;
+        let snapshot = |run: &Run<'_>| {
+            if q.compact {
+                let seats: Vec<Vec<usize>> = self
+                    .groups
+                    .iter()
+                    .map(|g| g.matching_seats(run).collect())
+                    .collect();
+                run.preview(seats)
+            } else {
+                run.summary()
+            }
+        };
         let chunk = if parallel && self.scanned != 0 {
             2048
         } else {
             self.slice_size
         };
         let end = q.budget.min(self.scanned + chunk);
+        let metered = self.window.is_some();
+        let mut used = Duration::ZERO;
         if parallel {
-            let hits: Vec<bool> = (self.scanned..end)
-                .into_par_iter()
-                .map(|i| {
-                    let bytes = self.base.at(i);
-                    let code = std::str::from_utf8(&bytes).unwrap();
-                    q.filter.matches(&Run::new(code, &q.party))
+            let mut hits = vec![false; end - self.scanned];
+            let offset = self.scanned;
+            used += hits
+                .par_chunks_mut(128)
+                .enumerate()
+                .map(|(idx, chunk)| {
+                    timed(metered, || {
+                        for (j, hit) in chunk.iter_mut().enumerate() {
+                            let bytes = self.base.at(offset + idx * 128 + j);
+                            let code = std::str::from_utf8(&bytes).unwrap();
+                            *hit = q.filter.matches(&Run::new(code, &q.party));
+                        }
+                    })
+                    .1
                 })
-                .collect();
-            for matched in hits {
-                let i = self.scanned;
-                self.scanned += 1;
-                if matched {
-                    self.results
-                        .push(Run::new(&self.base.string(i), &q.party).summary());
-                    self.found += 1;
-                    if self.found == q.limit {
-                        break;
+                .sum::<Duration>();
+            used += timed(metered, || {
+                for matched in hits {
+                    let i = self.scanned;
+                    self.scanned += 1;
+                    if matched {
+                        self.results
+                            .push(snapshot(&Run::new(&self.base.string(i), &q.party)));
+                        self.found += 1;
+                        if self.found == q.limit {
+                            break;
+                        }
                     }
                 }
-            }
+            })
+            .1;
         } else {
             let started = Instant::now();
             let from = self.scanned;
-            while self.scanned < end && self.found < q.limit {
-                let bytes = self.base.at(self.scanned);
-                let code = std::str::from_utf8(&bytes).unwrap();
-                let run = Run::new(code, &q.party);
-                self.scanned += 1;
-                if q.filter.matches(&run) {
-                    self.results.push(run.summary());
-                    self.found += 1;
+            used += timed(metered, || {
+                while self.scanned < end && self.found < q.limit {
+                    let bytes = self.base.at(self.scanned);
+                    let code = std::str::from_utf8(&bytes).unwrap();
+                    let run = Run::new(code, &q.party);
+                    self.scanned += 1;
+                    if q.filter.matches(&run) {
+                        self.results.push(snapshot(&run));
+                        self.found += 1;
+                    }
                 }
-            }
+            })
+            .1;
             // Give competing rooms comparable CPU time, not an identical
             // number of seeds. Only time this slice, excluding queue and I/O.
             // An opening check is much cheaper than eight complete shops.
@@ -193,9 +299,30 @@ impl Scan {
             let target = (self.scanned - from) as u128 * 1500 / micros;
             self.slice_size = target.clamp(128, 8192) as usize;
         }
-        let done = self.scanned == q.budget || self.found == q.limit;
-        if done || self.timer.elapsed().as_millis() - self.last >= 120 || self.results.len() >= 10 {
-            Some(self.report(done))
+        let mut stop = None;
+        if let Some(w) = &mut self.window {
+            w.used += used;
+            if w.used >= w.cpu {
+                stop = Some("cpu_slice");
+            } else if self.timer.elapsed() >= w.wall {
+                stop = Some("wall_slice");
+            }
+        }
+        if self.found == q.limit {
+            stop = Some("limit");
+        } else if self.scanned == q.budget {
+            stop = Some("budget");
+        }
+        let interval = if q.compact && self.last >= 500 && self.results.is_empty() {
+            500
+        } else {
+            120
+        };
+        if stop.is_some()
+            || self.timer.elapsed().as_millis() - self.last >= interval
+            || self.results.len() >= 10
+        {
+            Some(self.report(stop))
         } else {
             None
         }

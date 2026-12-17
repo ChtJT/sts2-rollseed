@@ -12,6 +12,8 @@ Invoke-CheckedCommand "python" @("scripts/smoke.py","target/release/spirelens.ex
 Invoke-CheckedCommand "python" @("scripts/check-service.py","target/release/spirelens.exe","--proxy")
 if (Get-Command -Name node -ErrorAction SilentlyContinue) {
     Invoke-CheckedCommand "node" @("--check","web/app.js")
+    Invoke-CheckedCommand "node" @("--check","web/search.js")
+    Invoke-CheckedCommand "node" @("tests/search.cjs")
     Invoke-CheckedCommand "node" @("tests/matches.cjs")
     Invoke-CheckedCommand "node" @("tests/history.cjs")
 }

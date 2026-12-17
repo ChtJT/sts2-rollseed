@@ -6,8 +6,9 @@ use crate::{
     rng::Dice,
 };
 use serde::Serialize;
+use std::cell::OnceCell;
 
-#[derive(Serialize, Debug, Clone, Copy)]
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Item {
     pub id: &'static str,
     pub cost: u16,
@@ -71,7 +72,9 @@ fn cards(
     let pity = if after == 0 {
         -0.05
     } else {
-        run.fights(seat)[after as usize - 1].rarity_after
+        run.with_fights(seat, after as usize, |fights| {
+            fights[after as usize - 1].rarity_after
+        })
     };
     let rare = pity
         + if run.party.ascension >= 7 {
@@ -123,20 +126,58 @@ fn cards(
     result
 }
 
-pub(crate) fn first(
-    run: &Run<'_>,
-    seat: usize,
-    personal: u64,
-    data: &'static MerchantPools,
-) -> Inventory {
-    let mut rng = Dice::stream(personal, "shops");
-    let after = run.party.shop_after.unwrap_or(1);
-    let deck = &run.party.version.data().roster[&run.party.players[seat]];
-    Inventory {
-        after,
-        relics: relics(&mut rng, run, seat, data),
-        potions: potions(&mut rng, &deck.potions),
-        cards: cards(&mut rng, run, seat, data, after),
-        removal: if run.party.ascension >= 6 { 100 } else { 75 },
+pub(crate) enum Section {
+    Relics,
+    Potions,
+    Cards,
+}
+
+#[derive(Default)]
+pub(crate) struct Shelves {
+    relics: OnceCell<[Item; 3]>,
+    potions: OnceCell<[Item; 3]>,
+    cards: OnceCell<[Item; 7]>,
+}
+
+impl Shelves {
+    // Two rarity rolls and three price rolls precede potions. Each of the
+    // three potions then consumes two draws. Neither needs card reward odds.
+    pub fn items(&self, run: &Run<'_>, seat: usize, personal: u64, section: Section) -> &[Item] {
+        let data = run.party.version.data();
+        let Some(stock) = data.merchant.as_ref() else {
+            return &[];
+        };
+        match section {
+            Section::Relics => self
+                .relics
+                .get_or_init(|| relics(&mut Dice::stream(personal, "shops"), run, seat, stock)),
+            Section::Potions => self.potions.get_or_init(|| {
+                let mut rng = Dice::stream(personal, "shops");
+                rng.skip(5);
+                potions(&mut rng, &data.roster[&run.party.players[seat]].potions)
+            }),
+            Section::Cards => self.cards.get_or_init(|| {
+                let mut rng = Dice::stream(personal, "shops");
+                rng.skip(5 + 6);
+                cards(
+                    &mut rng,
+                    run,
+                    seat,
+                    stock,
+                    run.party.shop_after.unwrap_or(1),
+                )
+            }),
+        }
+    }
+
+    pub fn inventory(&self, run: &Run<'_>, seat: usize, personal: u64) -> Inventory {
+        let get = |section| self.items(run, seat, personal, section);
+        Inventory {
+            after: run.party.shop_after.unwrap_or(1),
+            relics: get(Section::Relics).try_into().expect("three relics"),
+            potions: get(Section::Potions).try_into().expect("three potions"),
+            cards: get(Section::Cards).try_into().expect("seven cards"),
+            removal: if run.party.ascension >= 6 { 100 } else { 75 },
+        }
     }
 }

@@ -1,6 +1,6 @@
 # 把塔镜作为多人服务运行
 
-一个后台进程可以同时处理多个房间的条件查询。计算只使用 CPU。后台支持 1–4 人原版游戏，浏览器直接读取同一站点的网页和 JSON 接口。8 席模拟专供回环压测，不代表游戏或某款模组支持 8 人。实测数据见[并发压测](performance.md)。
+一个后台进程可以同时处理多个房间的条件查询。计算只使用 CPU。后台支持 1–4 人原版游戏，浏览器直接读取同一站点的网页和 JSON 接口。8 席模拟专供回环压测，不代表游戏或某款模组支持 8 人。实测数据见[100 房间对照](100-rooms.md)。
 
 ## 在一台机器上预览
 
@@ -27,13 +27,24 @@ curl --no-buffer -H 'Content-Type: application/json' -H 'X-SpireLens: 1' \
 | --- | --- | --- |
 | `--threads` | 系统可用 CPU 数减 1，最少 1，最多 16 | 所有房间共享的计算线程总数，可手动指定 1 到 min(可用 CPU 数, 32) |
 | `--capacity` | 96 | 同时接收的批量搜索数，范围 1–128 |
-| `--max-budget` | 100000 | 每个请求最多扫描多少颗，最大 100000000 |
+| `--max-budget` | 50000000 | 单次请求的扫描颗数上限，最大 100000000 |
 | `--max-results` | 20 | 每个请求最多返回多少条，最大 200 |
+| `--slice-cpu-ms` | 5000 | 每次请求的计算线程时间预算，1–10000 毫秒 |
+| `--slice-wall-ms` | 20000 | 每次请求的实际时间预算，1–30000 毫秒 |
+| `--default-version` | 0.115.0 | 网页初始规则。仅影响未指定版本的目录请求，不改变旧版查询 JSON 的语义 |
 | `--origin` | 未设置 | 反向代理的完整 HTTPS 来源，包含非默认端口，不带路径或末尾斜杠 |
 | `--bind` | 127.0.0.1 | 可显式指定单个私网 IPv4 地址或 100.64.0.0/10 地址，必须同时设置来源和回源密钥 |
 | `--proxy-secret-file` | 未设置 | 回源密钥文件，须指定 HTTPS 来源。服务启动时读取一次 |
 
 客户端省略 `limit`、`budget` 时默认请求 10 条和 10 万颗。若管理员下调上限，客户端应显式填写不超过上限的值。服务使用固定大小的计算线程池。每个搜索同一时刻最多提交一小批计算，繁忙时各房间轮流计算，空闲时同一房间可使用多个线程。读取缓慢的客户端等待网络写入时不会占住计算线程。关闭连接后会停止继续调度。
+
+## 分段、断点和网络
+
+服务按小批计算检查用时。一次请求先达到目标、颗数上限、计算时间或实际时间中的任意一项就返回尾帧。线程时间由 [cpu-time](https://docs.rs/cpu-time/latest/cpu_time/struct.ThreadTime.html) 分别读取后累加，系统不能提供线程计时的情况下取对应计算小批的实际用时。排队只占用实际时间。检查点位于小批之间，可能有一个小批及调度等待的误差。代理写入阻塞或网络延迟也可能让客户端更晚收到尾帧。
+
+网页默认使用精简列表、按需加载详情，每轮自动续搜最多 10 分钟。每段之间随机等待 260–539 毫秒。遇到断线、429 或 502–504 时按指数退避并随机错峰，尊重 `Retry-After`，连续重试最多 4 次。自动续搜超时或点击停止会中止当前 HTTP 请求和等待。服务器未启用 GPU 队列。详见[续搜和耗时粗估](query.md#读取在线搜索进度)。
+
+有可用的 gzip 时，服务器对搜索流使用一个 gzip 数据流，每条进度记录都调用 [flush](https://docs.rs/flate2/latest/flate2/write/struct.GzEncoder.html) 立即送出。首帧包含起点，普通查询的进度间隔约 120 毫秒，精简查询运行半秒后无新结果时约 500 毫秒，繁忙时另计排队。返回 `Vary: Accept-Encoding` 与 `X-Accel-Buffering: no`。支持 `br, gzip` 协商 gzip，单独的 br、空值或 `gzip;q=0` 返回原文。CDN 可能重写协商头，参见 [Cloudflare 的 Accept-Encoding 说明](https://developers.cloudflare.com/fundamentals/reference/http-headers/#accept-encoding)。
 
 ## 通过 HTTPS 提供网页
 
@@ -41,7 +52,7 @@ curl --no-buffer -H 'Content-Type: application/json' -H 'X-SpireLens: 1' \
 
 ```sh
 ./spirelens serve --origin https://seeds.example.com --port 52784 \
-  --threads 7 --capacity 96 --max-budget 100000 --max-results 20
+  --threads 7 --capacity 96 --max-budget 50000000 --max-results 20
 ```
 
 使用非特权账户运行。按[示例 Nginx 配置](../deploy/nginx.conf.example)设置真实域名、证书和私钥路径，在 Nginx 的 `http` 块中引入，先做配置检查。只对外提供 HTTPS 入口。反向代理需保留原始 Host，关闭响应缓冲以便及时返回搜索进度，并在客户端断开时停止上游请求。参见 [Nginx 反向代理文档](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)及 [HTTPS 配置](https://nginx.org/en/docs/http/configuring_https_servers.html)。
@@ -57,12 +68,15 @@ curl --no-buffer -H 'Content-Type: application/json' -H 'X-SpireLens: 1' \
 ```sh
 ./spirelens serve --bind 100.64.0.20 --port 52784 --origin https://seeds.example.com \
   --proxy-secret-file /etc/spirelens/proxy.secret --threads 3 --capacity 104 \
-  --max-budget 100000 --max-results 10
+  --max-budget 50000000 --max-results 10 --slice-cpu-ms 5000 \
+  --slice-wall-ms 20000 --default-version 0.115.0
 ```
 
 用密码学安全的随机源生成 32 字节，并保存为 64 位小写十六进制文本，文件末尾可含一个换行。密钥文件只允许管理员和服务账号读取。代理将相同的值写入 `X-SpireLens-Proxy-Secret`，覆盖访客输入。应在代理服务器上受保护的配置片段中使用 [proxy_set_header](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header)，覆盖网站和所有 API 路径。保留原始 Host 与浏览器 Origin。不要把密钥交给网页、写入仓库或记录到日志中。更换密钥后同步重启后端和重新加载代理配置。
 
 后端对每个请求都要求恰好一个密钥头，使用 [subtle 的常时间比较](https://docs.rs/subtle/latest/subtle/trait.ConstantTimeEq.html)核对相同长度的值。缺失、错误或重复时返回 403。回源鉴权确认代理身份，访客的登录和配额仍由入口负责。正式入口仅接受 1–4 席，`--simulate-eight` 不能绑定私网。
+
+在已有的 Nginx 或 Nginx Proxy Manager 配置中，将清空 `Accept-Encoding` 的指令改成 `proxy_set_header Accept-Encoding $http_accept_encoding;`。在同一层保留所有原有鉴权头、Host 与其他代理头。子级一旦自行配置任意 `proxy_set_header`，就不会继承父级同类指令。对搜索路径保持 HTTP/1.1、`proxy_buffering off`、`proxy_cache off`、`gzip off`，并确保断线能取消上游。验证时要分别检查直连回源的压缩及通过 CDN 后浏览器收到首帧、进度、尾帧的时间。
 
 ## 复测
 

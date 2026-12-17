@@ -43,16 +43,23 @@ fn observed(run: &Run<'_>) -> String {
 
 #[test]
 fn compare_game_113_1() {
+    assert_eq!(
+        verify_world(Version::Beta113, include_str!("fixtures/game113.txt")),
+        [67, 69, 116, 66]
+    );
+}
+
+fn verify_world(version: Version, lines: &str) -> [usize; 4] {
     let mut counts = [0; 4];
     let mut mismatches = vec![];
-    for row in include_str!("fixtures/game113.txt").lines() {
+    for row in lines.lines() {
         let [code, heroes, ascension, expected]: [&str; 4] = row
             .split_ascii_whitespace()
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
         let party = Party {
-            version: Version::Beta113,
+            version,
             players: heroes.split(',').map(str::to_string).collect(),
             ascension: ascension.parse().unwrap(),
             picks: vec![],
@@ -65,13 +72,13 @@ fn compare_game_113_1() {
             mismatches.push((code, heroes, ascension));
         }
     }
-    assert_eq!(counts, [67, 69, 116, 66]);
     assert!(
         mismatches.is_empty(),
         "{} mismatches, starting at {:?}",
         mismatches.len(),
         mismatches.first()
     );
+    counts
 }
 
 #[test]
@@ -132,19 +139,26 @@ fn choose(code: &str, party: &mut Party, picks: &str) {
 
 #[test]
 fn compare_game_113_1_choices() {
+    assert_eq!(
+        verify_rewards(Version::Beta113, include_str!("fixtures/picks113.txt")),
+        ([353, 335, 327, 295], 1994, 9552, 171, 63)
+    );
+}
+
+fn verify_rewards(version: Version, lines: &str) -> ([usize; 4], usize, usize, usize, usize) {
     use std::collections::BTreeSet;
     let mut counts = [0; 4];
     let mut potions = BTreeSet::new();
     let (mut choices, mut fights, mut bundles) = (0, 0, 0);
     let mut mismatch = Vec::new();
-    for row in include_str!("fixtures/picks113.txt").lines() {
+    for row in lines.lines() {
         let [code, heroes, ascension, picks, expected]: [&str; 5] = row
             .split_ascii_whitespace()
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
         let mut party = Party {
-            version: Version::Beta113,
+            version,
             players: heroes.split(',').map(str::to_string).collect(),
             ascension: ascension.parse().unwrap(),
             picks: vec![],
@@ -202,25 +216,28 @@ fn compare_game_113_1_choices() {
         mismatch.len(),
         mismatch.iter().take(15).collect::<Vec<_>>()
     );
-    assert_eq!(counts, [353, 335, 327, 295]);
-    assert_eq!(
-        (choices, fights, bundles, potions.len()),
-        (1994, 9552, 171, 63)
-    );
+    (counts, choices, fights, bundles, potions.len())
 }
 
 #[test]
 fn compare_game_113_1_merchant() {
+    assert_eq!(
+        verify_merchant(Version::Beta113, include_str!("fixtures/merchant113.txt")),
+        2661
+    );
+}
+
+fn verify_merchant(version: Version, lines: &str) -> usize {
     let mut checked = 0;
     let mut mismatches = Vec::new();
-    for row in include_str!("fixtures/merchant113.txt").lines() {
+    for row in lines.lines() {
         let [code, heroes, ascension, progress, after, picks, expected]: [&str; 7] = row
             .split_ascii_whitespace()
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
         let mut party = Party {
-            version: Version::Beta113,
+            version,
             players: heroes.split(',').map(str::to_string).collect(),
             ascension: ascension.parse().unwrap(),
             picks: vec![],
@@ -264,5 +281,124 @@ fn compare_game_113_1_merchant() {
         mismatches.len(),
         mismatches.iter().take(20).collect::<Vec<_>>()
     );
-    assert_eq!(checked, 2661);
+    checked
+}
+
+#[test]
+fn compare_game_115_0() {
+    let version = Version::Beta115;
+    assert_eq!(
+        verify_world(version, include_str!("fixtures/game115.txt")),
+        [3, 5, 2, 2]
+    );
+    let (teams, choices, fights, bundles, _) =
+        verify_rewards(version, include_str!("fixtures/rewards115.txt"));
+    assert_eq!((teams, choices, fights, bundles), ([3, 7, 2, 1], 0, 81, 0));
+    assert_eq!(
+        verify_merchant(version, include_str!("fixtures/merchant115.txt")),
+        34
+    );
+}
+
+#[test]
+fn compare_offered_choices_115_0() {
+    let mut choices = 0;
+    for row in include_str!("fixtures/choices115.txt").lines() {
+        let [seed, heroes, ascension, pick, expected]: [&str; 5] = row
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut party = Party {
+            version: Version::Beta115,
+            players: heroes.split(',').map(str::to_string).collect(),
+            ascension: ascension.parse().unwrap(),
+            picks: vec![],
+            shop_after: None,
+            card_unlocks: vec![],
+        };
+        choose(seed, &mut party, &pick.repeat(2));
+        party.check().unwrap();
+        let run = Run::new(seed, &party);
+        assert!(run.can_pick());
+        let mut hash = Sha256::new();
+        let mut add = |s: &str| {
+            hash.update(s.to_ascii_lowercase().replace('_', "").as_bytes());
+            hash.update(b"\n");
+        };
+        add(party.pick(0));
+        for battle in run.fights(0) {
+            add(&battle.gold.unwrap().to_string());
+            add(battle.potion_id.unwrap_or("-"));
+            for card in battle.cards {
+                add(card);
+            }
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            expected,
+            "P1 option {pick}"
+        );
+        choices += 1;
+    }
+    assert_eq!(choices, 3);
+}
+
+#[test]
+fn compare_catalog_115_0() {
+    let catalog = Version::Beta115.data();
+    let shop = catalog.merchant.as_ref().unwrap();
+    let mut checked = 0;
+    for line in include_str!("fixtures/catalog115.txt").lines() {
+        let (hero, expected) = line.split_once(' ').unwrap();
+        let mut hash = Sha256::new();
+        let mut add = |s: &str| {
+            hash.update(s.to_ascii_lowercase().replace('_', "").as_bytes());
+            hash.update(b"\n");
+        };
+        if hero == "Shared" {
+            for pool in [&shop.solo, &shop.multi] {
+                for t in &TIERS[1..] {
+                    for id in &pool[*t] {
+                        add(id);
+                    }
+                }
+            }
+            let mut excluded = shop.excluded.clone();
+            excluded.sort_by_cached_key(|s| s.to_ascii_lowercase());
+            for id in excluded {
+                add(&id);
+            }
+        } else {
+            let deck = &catalog.roster[hero];
+            for pool in [&deck.solo, &deck.multi] {
+                for tier in TIERS {
+                    let mut cards = pool[tier].clone();
+                    if hero != "Fool" {
+                        cards.sort_by_cached_key(|s| s.to_ascii_lowercase());
+                    }
+                    for id in cards {
+                        add(tier);
+                        add(&id);
+                        add(&shop.types[&id]);
+                    }
+                }
+            }
+            for group in &catalog.card_unlocks[hero] {
+                let mut ids = group.clone();
+                ids.sort_by_cached_key(|s| s.to_ascii_lowercase());
+                for id in ids {
+                    add(&id);
+                }
+            }
+            for tier in TIERS {
+                for id in &deck.potions[tier] {
+                    add(id);
+                }
+            }
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), expected, "{hero}");
+        checked += 1;
+    }
+    assert_eq!(checked, 7);
 }

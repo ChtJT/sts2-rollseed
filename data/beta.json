@@ -629,6 +629,16 @@
       ]
     }
   },
+  "delta115": {
+    "fool_first_group": ["ArrowStab", "BlossomShot", "Honing"],
+    "removed": ["RapidShot"],
+    "types": {
+      "Fear": "Skill",
+      "Optimism": "Skill",
+      "SteadyCadence": "Skill",
+      "TwinShot": "Attack"
+    }
+  },
   "unlocks113": {
     "Fool": [
       [

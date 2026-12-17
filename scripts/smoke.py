@@ -79,7 +79,7 @@ def smoke(url):
         except urllib.error.HTTPError as err:
             assert err.code == status and json.load(err)["error"]
 
-    for endpoint in ["/", "/style.css", "/app.js", "/history.js", "/tower.svg"]:
+    for endpoint in ["/", "/style.css", "/app.js", "/history.js", "/search.js", "/tower.svg"]:
         assert len(call(endpoint)) > 500
     catalog = json.loads(call("/api/catalog"))
     detected = cli("detect")["detected"]
@@ -105,7 +105,7 @@ def smoke(url):
     actual = json.loads(call("/api/inspect", partial_case))
     assert actual == cli("inspect", "-", body=partial_case)
     reject("/api/search", dict(query, party=partial, filter={"kind":"card","who":2,"value":"ChoLimbs"}))
-    for patch in [{"version":"0.115.0"}, {"card_unlocks":[0,4]}, {"card_unlocks":[3]}]:
+    for patch in [{"version":"0.111.1","players":["Ironclad","Silent"]}, {"card_unlocks":[0,4]}, {"card_unlocks":[3]}]:
         reject("/api/inspect", dict(case, party={**partial, **patch}))
     capsule = json.loads((ROOT / "examples/capsule.json").read_text(encoding="utf-8"))
     stream = [json.loads(line) for line in call("/api/search", capsule).splitlines()]
@@ -130,7 +130,7 @@ def smoke(url):
         main = version == "0.111.1"
         cat = json.loads(call("/api/catalog?version=" + version))
         assert (cat["version"], cat["build"]) == (version, build)
-        assert cat["detailed_rewards"] == (version == "0.113.1")
+        assert cat["detailed_rewards"] == (not main)
         if not cat["detailed_rewards"]:
             reject("/api/search", dict(merchant, party=dict(merchant["party"], version=version)))
             for kind, value in [("gold", "12"), ("potion", "FirePotion"), ("capsule", "PrayerWheel")]:
@@ -140,6 +140,9 @@ def smoke(url):
         assert len(cat["data"]["roster"]) == (5 if main else 6)
         assert len(cat["data"]["maps"]["Glory"]["events"]) == (25 if main else 28)
         if not main:
+            live = dict(merchant, party=dict(merchant["party"], version=version))
+            assert json.loads(call("/api/search",live).splitlines()[-1])["results"][0]["players"][0]["merchant"] == market
+            assert "merchant" in json.loads(call("/api/inspect", dict(case, party=dict(partial, version=version))))["players"][0]
             fool = cat["data"]["roster"]["Fool"]
             assert ("TwinShot" in fool["multi"]["Common"]) == (version == "0.115.0")
             assert cat["names"]["Fool"] == "愚者"

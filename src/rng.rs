@@ -44,6 +44,7 @@ pub fn hash(text: &str) -> u64 {
     h.0 ^ (h.0 >> 32)
 }
 
+#[derive(Clone)]
 pub struct Dice([u64; 4]);
 
 impl Dice {

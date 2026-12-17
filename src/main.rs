@@ -1,9 +1,10 @@
+mod compression;
 mod service;
 use axum::{
     Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -47,13 +48,15 @@ async fn catalog_json(
     let version = query
         .version
         .or_else(|| detected.as_ref().and_then(|d| d.matched))
+        .or_else(|| app.as_ref().map(|a| a.default_version))
         .unwrap_or_default();
     let release = version.release();
     let names: Value =
         serde_json::from_str(include_str!("../data/zh.json")).expect("invalid translations");
     Json(json!({"version":version,"branch":release.branch,"build":release.build,
         "versions":catalog::RELEASES,"detected":detected,"workers":max_workers(),"data":version.data(),
-        "service":app.as_ref().map(|a| &a.limits),
+        "service":app.as_ref().map(|a| &a.limits),"compact_search":true,
+        "server_version":env!("CARGO_PKG_VERSION"),
         "detailed_rewards":version.detailed_rewards(),
         "names":names,"solo":catalog::options(false),"multi":catalog::options(true),"ancients":catalog::ANCIENTS})).into_response()
 }
@@ -73,12 +76,14 @@ async fn inspect(
 
 async fn search(
     State(app): State<service::App>,
+    headers: HeaderMap,
     body: Result<Json<Query>, JsonRejection>,
 ) -> Response {
     let query = match body {
         Ok(Json(v)) => v,
         Err(e) => return bad(e.body_text()),
     };
+    let gzip = app.is_some() && compression::accepts_gzip(&headers);
     let (tx, rx) = mpsc::channel(2);
     if let Some(service) = app {
         let Some(permit) = service.reserve() else {
@@ -108,11 +113,31 @@ async fn search(
             );
         });
     }
-    (
+    let stream = ReceiverStream::new(rx);
+    let body = if gzip {
+        compression::encode(stream)
+    } else {
+        Body::from_stream(stream)
+    };
+    let mut response = (
         [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
-        Body::from_stream(ReceiverStream::new(rx)),
+        body,
     )
-        .into_response()
+        .into_response();
+    response.headers_mut().insert(
+        header::VARY,
+        header::HeaderValue::from_static("Accept-Encoding"),
+    );
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", header::HeaderValue::from_static("no"));
+    if gzip {
+        response.headers_mut().insert(
+            header::CONTENT_ENCODING,
+            header::HeaderValue::from_static("gzip"),
+        );
+    }
+    response
 }
 
 async fn check_site(State(app): State<service::App>, mut req: Request, next: Next) -> Response {
@@ -123,7 +148,14 @@ async fn check_site(State(app): State<service::App>, mut req: Request, next: Nex
         return error(StatusCode::FORBIDDEN, "请求站点或请求头不符合服务配置。");
     }
     req.headers_mut().remove(service::PROXY_HEADER);
+    let buffered = app.is_some()
+        && req.uri().path() != "/api/search"
+        && req.method() != axum::http::Method::HEAD;
+    let gzip = buffered && compression::accepts_gzip(req.headers());
     let mut res = next.run(req).await;
+    if buffered && res.status().is_success() {
+        res = compression::buffered(res, gzip).await;
+    }
     res.headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     res.headers_mut().insert(header::CONTENT_SECURITY_POLICY,
@@ -167,6 +199,15 @@ fn routes(app: service::App) -> Router {
                 asset(
                     "text/javascript; charset=utf-8",
                     include_str!("../web/history.js"),
+                )
+            }),
+        )
+        .route(
+            "/search.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/search.js"),
                 )
             }),
         )
@@ -247,7 +288,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "spirelens [--port 52784] [--no-browser]\nspirelens detect\nspirelens inspect <file.json>\nspirelens search <file.json>\nspirelens serve [--port 52784] [--origin https://seeds.example.com] [--bind PRIVATE_IPV4 --proxy-secret-file PATH] [--threads N] [--capacity N] [--max-budget N] [--max-results N]\nOnly for local load tests: serve --simulate-eight"
+                    "spirelens [--port 52784] [--no-browser]\nspirelens detect\nspirelens inspect <file.json>\nspirelens search <file.json>\nspirelens serve [--port 52784] [--origin https://seeds.example.com] [--bind PRIVATE_IPV4 --proxy-secret-file PATH] [--threads N] [--capacity N] [--max-budget N] [--max-results N] [--slice-cpu-ms N] [--slice-wall-ms N] [--default-version VERSION]\nOnly for local load tests: serve --simulate-eight"
                 );
                 return Ok(());
             }

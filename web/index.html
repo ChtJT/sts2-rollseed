@@ -6,6 +6,7 @@
 <title>塔镜 · SpireLens</title>
 <link rel="icon" href="data:,"><link rel="stylesheet" href="style.css">
 <script src="history.js" defer></script>
+<script src="search.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -40,8 +41,9 @@
 <article id="settings">
 <details><summary>搜索设置 <span id="settingsText"></span></summary>
 <div class="settings"><label>目标数量<input id="limit" type="number" value="10" min="1" max="200" inputmode="numeric"></label>
-<label>扫描上限<input id="budget" type="number" value="100000" min="1" max="100000000" inputmode="numeric"></label>
+<label><span id="budgetLabel">扫描上限</span><input id="budget" type="number" value="100000" min="1" max="100000000" inputmode="numeric"></label>
 <label>CPU 线程<select id="workers"></select></label></div>
+<label id="autoRow" hidden><input id="autoSearch" type="checkbox" aria-describedby="serviceLimits">自动续搜，单轮最多 10 分钟</label>
 <p class="hint" id="serviceLimits" hidden></p>
 <label>起始种子<input id="start" placeholder="留空随机生成 · 12 位" maxlength="12" autocomplete="off" spellcheck="false"></label></details>
 </article>

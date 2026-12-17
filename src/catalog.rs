@@ -46,8 +46,8 @@ pub const RELEASES: [Release; 3] = [
         branch: "public-beta",
         label: "公开 Beta",
         build: "27301894",
-        card_unlocks: false,
-        merchant: false,
+        card_unlocks: true,
+        merchant: true,
     },
 ];
 
@@ -70,7 +70,7 @@ impl Version {
     }
     // Only enable these predictions for a build with matching game observations.
     pub fn detailed_rewards(self) -> bool {
-        self == Self::Beta113
+        matches!(self, Self::Beta113 | Self::Beta115)
     }
 }
 pub const TIERS: [&str; 3] = ["Common", "Uncommon", "Rare"];
@@ -208,15 +208,23 @@ fn beta_catalog(version: Version) -> Catalog {
         bags: Pools,
     }
     #[derive(Deserialize)]
+    struct Changes {
+        fool_first_group: Vec<String>,
+        removed: Vec<String>,
+        types: BTreeMap<String, String>,
+    }
+    #[derive(Deserialize)]
     struct Delta {
         events: Pools,
         fool: Fool,
+        delta115: Changes,
         unlocks113: BTreeMap<String, [Vec<String>; 3]>,
         potions113: BTreeMap<String, Pools>,
     }
     let Delta {
         events,
         fool,
+        delta115,
         unlocks113,
         mut potions113,
     } = serde_json::from_str(include_str!("../data/beta.json")).expect("invalid beta catalog");
@@ -240,12 +248,19 @@ fn beta_catalog(version: Version) -> Catalog {
             shop_cards: vec![],
         },
     );
-    if version == Version::Beta113 {
-        data.merchant = Some(
+    if version.detailed_rewards() {
+        let mut stock: MerchantPools =
             serde_json::from_str(include_str!("../data/merchant113.json"))
-                .expect("invalid merchant pools"),
-        );
+                .expect("invalid merchant pools");
         data.card_unlocks = unlocks113;
+        if version == Version::Beta115 {
+            data.card_unlocks.get_mut("Fool").expect("Fool packs")[0] = delta115.fool_first_group;
+            for id in delta115.removed {
+                stock.types.remove(&id);
+            }
+            stock.types.extend(delta115.types);
+        }
+        data.merchant = Some(stock);
         for (hero, deck) in &mut data.roster {
             deck.potions = potions113.remove(hero).expect("character potions");
             for tier in TIERS {
@@ -346,14 +361,14 @@ impl Party {
             .shop_after
             .is_some_and(|n| n > 3 || self.version.data().merchant.is_none())
         {
-            return Err("仅 v0.113.1 支持首店库存，进店前的连续普通战可填 0–3。".into());
+            return Err("首店库存支持 v0.113.1 和 v0.115.0，进店前的连续普通战可填 0–3。".into());
         }
         if !self.card_unlocks.is_empty()
             && (self.version.data().card_unlocks.is_empty()
                 || self.card_unlocks.len() != self.players.len()
                 || self.card_unlocks.iter().any(|&n| n > 3))
         {
-            return Err("仅 v0.113.1 支持分席位设置角色卡牌解锁组数，每人填 0–3。".into());
+            return Err("角色卡牌解锁组数支持 v0.113.1 和 v0.115.0，每人填 0–3。".into());
         }
         let available = options(self.multi());
         if (!self.picks.is_empty() && self.picks.len() != self.players.len())

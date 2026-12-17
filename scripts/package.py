@@ -37,7 +37,7 @@ for name in sys.argv[1:] or targets:
         z.write(root / "docs/development.md", "docs/development.md")
         z.write(root / "docs/preview.png", "docs/preview.png")
         z.write(root / "docs/merchant.png", "docs/merchant.png")
-        for doc in ["serve.md", "performance.md", "load-results.json"]:
+        for doc in ["serve.md", "performance.md", "load-results.json", "100-rooms.md", "100-rooms.json"]:
             z.write(root / "docs" / doc, "docs/" + doc)
         z.write(root / "deploy/nginx.conf.example", "deploy/nginx.conf.example")
     with zipfile.ZipFile(output) as z:

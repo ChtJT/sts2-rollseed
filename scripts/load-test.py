@@ -173,14 +173,14 @@ def meets_preferences(hit, target):
     return True
 
 
-def scenario(port, number, budget, mode):
+def scenario(port, number, budget, mode, compact=False, version="0.113.1"):
     # Disjoint intervals with a known interior hit. Only preferences can
     # finish before the anchor, when ten earlier results fill the request.
     if mode == "blend":
         mode = ["mixed", "preferences", "shops", "preferences"][number % 4]
     base = 5_831_259_734_955_100 + number * 101_000_000
     players = [HEROES[(number + i * (1 if number % 2 else 5)) % len(HEROES)] for i in range(8)]
-    party = dict(version="0.113.1", players=players, ascension=number % 11,
+    party = dict(version=version, players=players, ascension=number % 11,
                  card_unlocks=[(number + i) % 4 for i in range(8)],
                  shop_after=3 if mode in ROUTE_MODES else 1 + number % 3)
     anchor = code(base + budget * 3 // 4)
@@ -191,7 +191,16 @@ def scenario(port, number, budget, mode):
     else:
         filters = {"mixed": mixed, "shops": shops, "preferences": preferences}[mode](run)
     req = dict(party=party, start=code(base), limit=10, budget=budget, filter=filters)
+    if compact:
+        req["compact"] = True
     return json.dumps(req, separators=(",", ":")).encode(), base, budget, run, mode
+
+
+def project(run):
+    """Independent projection of a full inspect result for these unbound queries."""
+    return dict(version=run["version"], seed=run["seed"], compact=True, simulation=True, groups=[],
+        players=[{k:p[k] for k in ("hero","pick","offer","capsule")} for p in run["players"]],
+        acts=[{k:a[k] for k in ("map","ancient","bosses")} for a in run["acts"]])
 
 
 @contextlib.contextmanager
@@ -230,12 +239,12 @@ http {{
             proxy_pass http://127.0.0.1:{port};
             proxy_http_version 1.1;
             proxy_set_header Host $http_host;
+            proxy_set_header Accept-Encoding $http_accept_encoding;
             proxy_set_header Connection "";
             proxy_buffering off;
             proxy_read_timeout 180s;
-            gzip on;
-            gzip_types application/json application/x-ndjson;
-            gzip_comp_level 2;
+            proxy_cache off;
+            gzip off;
         }}
     }}
 }}
@@ -276,7 +285,7 @@ def decoded_lines(response, lengths):
     assert not pending and (not decoder or decoder.eof)
 
 
-def query(address, sample, gate):
+def query(address, sample, gate, compact, gzip):
     body, base, budget, expected, mode = sample
     start = code(base)
     port, tls = address
@@ -286,57 +295,88 @@ def query(address, sample, gate):
         # Include TCP and (for HTTPS) the TLS handshake in request latency.
         gate.wait(timeout=20)
         sent = time.perf_counter()
-        conn.request("POST", "/api/search", body, {**HEADERS, "Accept-Encoding": "gzip"})
-        response = conn.getresponse()
-        if response.status != 200:
-            raise ValueError(str(response.status) + " " + response.read().decode()[:150])
-        first = first_slice = first_hit = None
-        last = None
+        encoding = "gzip" if gzip else "identity"
+        headers = {**HEADERS, "Accept-Encoding": "br, gzip" if gzip else "identity"}
+        first = first_slice = first_hit = first_queue = None
         hits = []
-        messages = 0
+        messages = scans = attempts = upload = queue_us = 0
         max_gap = 0
         prev = sent
         lengths = [0, 0]
-        for line in decoded_lines(response, lengths):
-            now = time.perf_counter()
-            max_gap = max(max_gap, now - prev)
-            prev = now
-            part = json.loads(line)
-            if part.get("error"):
-                raise ValueError(part["error"])
-            if first is None:
-                first = now-sent
-                assert part["scanned"] == 0 and part["next"] == start
-            if first_slice is None and part["scanned"] > 0:
-                first_slice = now-sent
-            assert part["version"] == "0.113.1" and part["simulation"] and part["start"] == start
-            assert last is None or (part["scanned"] > last["scanned"] and not last["done"])
-            hits.extend(part["results"])
-            if hits and first_hit is None:
-                first_hit = now - sent
-            assert part["found"] == len(hits)
-            messages += 1
-            last = part
+        request = json.loads(body)
+        # This test intentionally exhausts the specified scan interval, even
+        # for rare rules. Limit browser-style controls to the actual browser.
+        while scans < budget and len(hits) < 10:
+            payload = body if not attempts else json.dumps(dict(request, start=code(base+scans),
+                budget=budget-scans, limit=10-len(hits)), separators=(",", ":")).encode()
+            attempts += 1
+            upload += len(payload)
+            conn.request("POST", "/api/search", payload, headers)
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError(str(response.status) + " " + response.read().decode()[:150])
+            assert response.getheader("Content-Encoding", "identity") == encoding
+            if gzip:
+                assert "accept-encoding" in response.getheader("Vary","").lower()
+            last = None
+            previous_hits = len(hits)
+            for line in decoded_lines(response, lengths):
+                now = time.perf_counter()
+                max_gap = max(max_gap, now - prev)
+                prev = now
+                part = json.loads(line)
+                if part.get("error"):
+                    raise ValueError(part["error"])
+                if first is None:
+                    first = now-sent
+                if first_slice is None and part["scanned"] > 0:
+                    first_slice = now-sent
+                assert part["version"] == request["party"]["version"] and part["simulation"]
+                assert part["start"] == code(base + scans)
+                assert part["next"] == code(base + scans + part["scanned"])
+                if last is None:
+                    assert part["scanned"] == part["found"] == 0
+                else:
+                    assert not last["done"] and (part["scanned"] > last["scanned"] or
+                        (part["done"] and part["scanned"] == last["scanned"]))
+                hits.extend(part["results"])
+                if hits and first_hit is None:
+                    first_hit = now-sent
+                assert part["found"] == len(hits) - previous_hits
+                messages += 1
+                last = part
+            assert last and last["done"] and 1 <= last["scanned"] <= budget - scans
+            assert last["total_queue_us"] >= last["first_queue_us"] >= 0
+            if first_queue is None:
+                first_queue = last["first_queue_us"]
+            queue_us += last["total_queue_us"]
+            scans += last["scanned"]
+            if scans < budget and len(hits) < 10:
+                assert last["stop_reason"] in ("cpu_slice", "wall_slice")
         done = time.perf_counter()
-        assert last and last["done"] and last["next"] == code(base + last["scanned"])
-        assert last["total_queue_us"] >= last["first_queue_us"] >= 0
-        assert 1 <= last["scanned"] <= budget
-        assert last["scanned"] == budget or len(hits) == 10
+        assert scans == budget or len(hits) == 10
+        anchor = project(expected) if compact else expected
+        checks = []
         if mode == "preferences":
             codes = [r["seed"] for r in hits]
             assert 1 <= len(codes) <= 10 and codes == sorted(set(codes))
             assert start <= codes[0] <= codes[-1] < last["next"]
             if expected["seed"] < last["next"]:
-                assert expected in hits
-            assert all(r["simulation"] and len(r["players"]) == 8 and meets_preferences(r, expected)
-                       for r in hits)
+                assert anchor in hits
+            if compact:
+                # Verify the full matches outside timed work, without running
+                # a second inspection workload in parallel with the benchmark.
+                checks = [(json.loads(body)["party"], r, expected) for r in hits]
+            else:
+                assert all(r["simulation"] and len(r["players"]) == 8 and meets_preferences(r, expected)
+                           for r in hits)
         else:
-            assert hits == [expected], "missing, duplicated or unexpected hit"
+            assert hits == [anchor], "missing, duplicated or unexpected hit"
         return dict(mode=mode, sent=sent, done=done, seconds=done-sent, first=first, first_slice=first_slice,
-                    max_gap=max_gap, scanned=last["scanned"], messages=messages,
+                    max_gap=max_gap, scanned=scans, messages=messages, requests=attempts,
                     first_hit=first_hit, hits=len(hits), wire=lengths[0], raw=lengths[1],
-                    first_queue_ms=last["first_queue_us"]/1000, queue_s=last["total_queue_us"]/1e6,
-                    upload=len(body))
+                    first_queue_ms=first_queue/1000, queue_s=queue_us/1e6,
+                    upload=upload, checks=checks)
     finally:
         conn.close()
 
@@ -353,29 +393,31 @@ def usage(pid):
         return {}
 
 
-def bench(exe, rooms, budget, modes, workers, nginx):
+def bench(exe, rooms, budget, modes, workers, nginx, compact, gzip, version, wall):
     cmd = [exe, "serve", "--port", "0", "--simulate-eight", "--capacity", str(max(96, rooms)),
            "--max-budget", str(max(100000, budget))]
     if workers:
         cmd += ["--threads", str(workers)]
+    if wall:
+        cmd += ["--slice-wall-ms", str(wall)]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
     try:
         hello = proc.stdout.readline().decode("utf8", "replace")
         if not (match := re.search(r"http://127\.0\.0\.1:(\d+)", hello)):
             raise RuntimeError("Unable to start local simulation service")
         port = int(match[1])
-        service = get(port, "/api/catalog?version=0.113.1")["service"]
+        service = get(port, "/api/catalog?version="+version)["service"]
         assert service["simulate_eight"]
         with endpoint(port, nginx) as address:
             for i, mode in enumerate(modes, 1):
-                cases = [scenario(port, n, budget, mode) for n in range(rooms)]
-                run_batch(proc, service, address, cases, budget, mode, i)
+                cases = [scenario(port, n, budget, mode, compact, version) for n in range(rooms)]
+                run_batch(proc, service, address, cases, budget, mode, i, port, compact, gzip or bool(nginx))
     finally:
         proc.terminate()
         proc.wait(timeout=10)
 
 
-def run_batch(proc, service, address, cases, budget, mode, batch):
+def run_batch(proc, service, address, cases, budget, mode, batch, port, compact, gzip):
     rooms = len(cases)
     gate = threading.Barrier(rooms)
     print(f"Starting {mode}: {rooms} rooms x 8 seats x {budget} seeds, "
@@ -384,7 +426,7 @@ def run_batch(proc, service, address, cases, budget, mode, batch):
     errors, ok = [], []
     with concurrent.futures.ThreadPoolExecutor(max_workers=rooms) as pool:
         start = time.perf_counter()
-        futures = [pool.submit(query, address, sample, gate) for sample in cases]
+        futures = [pool.submit(query, address, sample, gate, compact, gzip) for sample in cases]
         pending = set(futures)
         while pending:
             _, pending = concurrent.futures.wait(pending, timeout=20)
@@ -397,7 +439,12 @@ def run_batch(proc, service, address, cases, budget, mode, batch):
             except Exception as err:
                 errors.append([i, repr(err)])
     after = usage(proc.pid)
+    for row in ok:
+        for party, card, expected in row["checks"]:
+            details = get(port, "/api/inspect", dict(party=party, seed=card["seed"]))
+            assert card == project(details) and meets_preferences(details, expected)
     summary = dict(mode=mode, rooms=rooms, seats=rooms*8, rules_per_seat=10, budget=budget,
+                   compact=compact, gzip=gzip, version=cases[0][3]["version"],
                    transport="https-nginx" if address[1] else "http", batch_in_process=batch,
                    finished=len(ok), errors=len(errors), cpu_workers=service["threads"])
     if ok:
@@ -408,6 +455,7 @@ def run_batch(proc, service, address, cases, budget, mode, batch):
         scanned = sum(t["scanned"] for t in ok)
         concurrent_requests = max(sum(t["sent"] <= at["sent"] < t["done"] for t in ok) for at in ok)
         summary.update(scanned=scanned, elapsed_s=round(elapsed, 4), launch_spread_ms=round(spread*1000, 1),
+                       requests=sum(t["requests"] for t in ok), max_requests=max(t["requests"] for t in ok),
                        peak_inflight=concurrent_requests, hits=sum(t["hits"] for t in ok),
                        messages=sum(t["messages"] for t in ok), request_bytes=sum(t["upload"] for t in ok),
                        body_bytes=sum(t["wire"] for t in ok), raw_bytes=sum(t["raw"] for t in ok),
@@ -449,7 +497,11 @@ def main():
     parser.add_argument("--rooms", type=int, default=80)
     parser.add_argument("--budget", type=int, default=10000)
     parser.add_argument("--threads", type=int, default=0)
+    parser.add_argument("--version", choices=["0.113.1","0.115.0"], default="0.113.1")
+    parser.add_argument("--slice-wall-ms", type=int, help="Override the service slice to exercise resumption")
     parser.add_argument("--nginx", type=Path, help="Optional local Linux Nginx binary for HTTPS and gzip tests")
+    parser.add_argument("--compact", action="store_true", help="Ask for the browser result list instead of full runs")
+    parser.add_argument("--gzip", action="store_true", help="Request and verify gzip on direct HTTP connections")
     parser.add_argument("--reuse", action="store_true",
                         help="Keep the same server and proxy across all batches to check resource reuse")
     parser.add_argument("--repeat", type=int, default=1)
@@ -462,11 +514,14 @@ def main():
         parser.error("Assertions are needed to verify every response. Disable Python optimization.")
     if not 1 <= args.repeat <= 20:
         parser.error("Use 1–20 repetitions")
+    if args.slice_wall_ms is not None and not 1 <= args.slice_wall_ms <= 30000:
+        parser.error("Wall budget must be between 1 and 30000 ms")
     modes = {"all": BASE_MODES, "routes": ROUTE_MODES,
              "extended": BASE_MODES + ROUTE_MODES}.get(args.mode, [args.mode])
     batches = modes * args.repeat
     for group in ([batches] if args.reuse else [[mode] for mode in batches]):
-        bench(str(args.program.resolve()), args.rooms, args.budget, group, args.threads, args.nginx)
+        bench(str(args.program.resolve()), args.rooms, args.budget, group, args.threads, args.nginx,
+              args.compact, args.gzip, args.version, args.slice_wall_ms)
 
 
 if __name__ == "__main__":

@@ -42,6 +42,12 @@ const target = group('all', [
 ]);
 assert.equal(evaluate(target, run).children[2].pos, 3);
 const hit = highlights(target, run);
+const compact = { ...run, compact:true, groups:[[0]], players:run.players.map(({offer}) => ({offer})) };
+const boundOpener = group('players', [leaf('opening', 'A'), card]);
+const previewHit = highlights(boundOpener, compact);
+assert(previewHit('opening', 'A', 0));
+assert(!previewHit('opening', 'A', 1));
+assert(!previewHit('opening', 'A', 2));
 assert(hit('shopcard', 'K', 0, 1));
 assert(!hit('shopcard', 'K', 1, 1));
 assert(!hit('shopcard', 'K', 2, 1));

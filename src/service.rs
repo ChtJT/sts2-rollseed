@@ -22,6 +22,10 @@ pub struct Limits {
     pub capacity: usize,
     pub max_budget: usize,
     pub max_results: usize,
+    pub slice_cpu_ms: usize,
+    pub slice_wall_ms: usize,
+    pub auto_ms: usize,
+    pub gpu_available: bool,
     pub simulate_eight: bool,
 }
 
@@ -30,8 +34,12 @@ impl Default for Limits {
         Self {
             threads: max_workers(),
             capacity: 96,
-            max_budget: 100_000,
+            max_budget: 50_000_000,
             max_results: 20,
+            slice_cpu_ms: 5_000,
+            slice_wall_ms: 20_000,
+            auto_ms: spirelens::search::AUTO_MS,
+            gpu_available: false,
             simulate_eight: false,
         }
     }
@@ -40,6 +48,7 @@ impl Default for Limits {
 #[derive(Default)]
 pub struct Options {
     pub limits: Limits,
+    default_version: Option<spirelens::catalog::Version>,
     origin: Option<String>,
     bind: Option<Ipv4Addr>,
     secret_file: Option<PathBuf>,
@@ -54,6 +63,12 @@ impl Options {
         let mut next = || args.next().ok_or_else(|| format!("缺少 {flag} 的值"));
         let num = |v: String| v.parse::<usize>().map_err(|_| format!("{flag} 需要正整数"));
         match flag {
+            "--default-version" => {
+                self.default_version = Some(
+                    serde_json::from_value(serde_json::Value::String(next()?))
+                        .map_err(|_| "不支持此默认规则版本。")?,
+                )
+            }
             "--origin" => self.origin = Some(next()?),
             "--bind" => self.bind = Some(next()?.parse().map_err(|_| "请指定私网 IPv4 地址")?),
             "--proxy-secret-file" => self.secret_file = Some(next()?.into()),
@@ -61,6 +76,8 @@ impl Options {
             "--capacity" => self.limits.capacity = num(next()?)?,
             "--max-budget" => self.limits.max_budget = num(next()?)?,
             "--max-results" => self.limits.max_results = num(next()?)?,
+            "--slice-cpu-ms" => self.limits.slice_cpu_ms = num(next()?)?,
+            "--slice-wall-ms" => self.limits.slice_wall_ms = num(next()?)?,
             "--simulate-eight" => self.limits.simulate_eight = true,
             _ => return Err(format!("未知服务参数 {flag}")),
         }
@@ -80,6 +97,11 @@ impl Options {
             return Err("使用回源密钥时需提供 --origin。".into());
         }
         let max = std::thread::available_parallelism().map_or(1, |n| n.get().min(32));
+        if !(1..=10_000).contains(&limits.slice_cpu_ms)
+            || !(1..=30_000).contains(&limits.slice_wall_ms)
+        {
+            return Err("每片 CPU 预算需为 1–10000 毫秒，实际用时上限为 1–30000 毫秒。".into());
+        }
         if !(1..=max).contains(&limits.threads)
             || !(1..=128).contains(&limits.capacity)
             || !(1..=100_000_000).contains(&limits.max_budget)
@@ -104,6 +126,9 @@ impl Options {
             .map_err(|e| e.to_string())?;
         Ok(Arc::new(Service {
             bind,
+            default_version: self
+                .default_version
+                .unwrap_or(spirelens::catalog::Version::Beta115),
             proxy_secret,
             host,
             origin: self.origin,
@@ -157,6 +182,7 @@ fn public_host(origin: &str) -> Result<String, String> {
 
 pub struct Service {
     pub limits: Limits,
+    pub default_version: spirelens::catalog::Version,
     pub bind: Ipv4Addr,
     proxy_secret: Option<[u8; 64]>,
     origin: Option<String>,
@@ -214,6 +240,7 @@ impl Service {
             ));
         }
         Scan::new(q, self.limits.simulate_eight)
+            .map(|s| s.with_time_limits(self.limits.slice_cpu_ms, self.limits.slice_wall_ms))
     }
 
     /// At most one queued slice per request. A slow HTTP reader waits in an

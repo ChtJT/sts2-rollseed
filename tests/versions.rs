@@ -106,8 +106,24 @@ fn versioned_cards_and_unlocks() {
         assert!(old.check().is_err());
     }
     let mut newer = beta;
-    newer.card_unlocks = vec![3, 1];
-    assert!(newer.check().is_err());
+    newer.card_unlocks = vec![0, 1];
+    newer.check().unwrap();
+    old.card_unlocks = newer.card_unlocks.clone();
+    for (id, new) in [("Honing", false), ("Quiver", true)] {
+        let rule = json!({"kind":"card","who":1,"value":id,"to":3});
+        assert_eq!(accepted(&newer, rule.clone()), new);
+        assert_eq!(accepted(&old, rule), !new);
+        assert!(accepted(
+            &newer,
+            json!({"kind":"card","who":2,"value":id,"to":3})
+        ));
+    }
+    let kinds = &Version::Beta115.data().merchant.as_ref().unwrap().types;
+    for id in ["SteadyCadence", "Fear", "Optimism"] {
+        assert_eq!(kinds[id], "Skill");
+    }
+    assert_eq!(kinds["TwinShot"], "Attack");
+    assert!(!kinds.contains_key("RapidShot"));
 }
 
 #[test]
@@ -255,8 +271,8 @@ fn capsule_preview_and_granted_effects() {
             who == 0 || who == 2
         );
     }
-    for v in [Version::Beta115, Version::Main] {
-        let other = party(v, &["Silent"]);
+    {
+        let other = party(Version::Main, &["Silent"]);
         assert!(!accepted(&other, target.clone()));
         assert!(!accepted(
             &other,
@@ -329,8 +345,8 @@ fn first_shop_conditions() {
     ));
     p.shop_after = Some(4);
     assert!(p.check().is_err());
-    for v in [Version::Main, Version::Beta115] {
-        p.version = v;
+    {
+        p.version = Version::Main;
         p.shop_after = Some(1);
         assert!(p.check().is_err());
         p.shop_after = None;

@@ -91,11 +91,12 @@ fn compare_runs(version: Version, lines: &str) {
         party.check().unwrap();
         let run = Run::new(code, &party);
         let mut actual = fingerprint(&run);
-        if version == Version::Beta113 && actual != expected {
+        if version.detailed_rewards() && actual != expected {
             // The external tool advances by one draw for Small Capsule but
             // does not apply the granted relic. Retain every original
             // reference and verify its full fingerprint under that assumption.
-            // The actual predictions are checked independently in game.rs.
+            // Installed-game post-choice coverage is separate from this
+            // external comparison (see game.rs for the v0.113.1 pick suite).
             let mut reference = party.clone();
             for (seat, pick) in reference.picks.iter_mut().enumerate() {
                 if pick == "small_capsule"
@@ -119,7 +120,25 @@ fn compare_runs(version: Version, lines: &str) {
         }
         counts[team.len() - 1] += 1;
     }
-    if version == Version::Beta113 {
+    if version == Version::Beta115 {
+        assert_eq!(
+            corrected,
+            [
+                "RY7A6UR3QPJP",
+                "EL2ST1514863",
+                "AQLUBEE24VKY",
+                "0PX029KPBU6M",
+                "SLMD9UWB1GE6",
+                "BR9BYY8K0T53",
+                "9QTA5UPEWLQ8",
+                "WW67JH94HK96",
+                "A9F1XWE2B5FJ",
+                "04LTMR4SFXY7",
+                "M83T4B7990RU",
+                "N4N7MNYUZT1Q"
+            ]
+        );
+    } else if version == Version::Beta113 {
         assert_eq!(
             corrected,
             [

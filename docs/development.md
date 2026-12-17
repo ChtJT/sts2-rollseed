@@ -6,6 +6,8 @@
 
 开发机版本放在远端家目录的 sts2-seed 下。执行 `./scripts/remote-preview.sh SSH别名`，再打开脚本打印的地址。程序和计算均在远端，浏览器经本地回环端口访问，Ctrl+C 退出。第二个参数可以指定空闲端口。若本机有 Python 3，脚本会尝试从 Steam 库读版本标记，在打印的预览地址片段中带上版本和构建号。复制完整地址即可按本机安装版本预览。文件路径、玩家信息和原始文件不会传给开发机。没有 Python 也能手动切换版本。
 
+如果安装了 Node.js，验证脚本还会运行浏览器条件、历史记录和自动续搜的逻辑测试。自动续搜用虚拟时间核对 10 分钟边界、限流退避、突然断线、断点回绕及取消。需要完整浏览器回归时，可在已安装 Playwright 和 Chromium 的开发机执行 `node tests/service-ui.cjs`。可用 `PLAYWRIGHT_CORE` 指定 playwright-core 模块路径，`CHROMIUM` 指定浏览器路径。测试只连接临时回环服务。
+
 ## 安装与历史核对
 
 原生程序使用 `spirelens detect` 输出匹配结果和当前支持的版本列表。通过 `STS2_DIR` 可以显式指定包含 release_info.json 的游戏目录或 Mac 的应用包。通过 `STEAM_DIR` 可以指定 Steam 根目录。显式设置优先。自动检测只读 Steam 库列表、游戏清单和发行元数据。安装版本未知或标记冲突时，`detected.matched` 为 null。

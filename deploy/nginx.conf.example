@@ -1,7 +1,6 @@
 # Include in the http {} block of Nginx. Replace the hostname and certificate
-# paths. The per-IP limits here assume direct browser traffic, not a shared
-# application upstream or a CDN.
-limit_req_zone $binary_remote_addr zone=spire_search_rate:10m rate=3r/s;
+# paths. The per-IP limits here assume direct browser traffic.
+limit_req_zone $binary_remote_addr zone=spire_search_rate:10m rate=5r/s;
 limit_conn_zone $binary_remote_addr zone=spire_search_slots:10m;
 
 server {
@@ -16,12 +15,14 @@ server {
     proxy_http_version 1.1;
     proxy_set_header Host $http_host;
     proxy_set_header Connection "";
+    proxy_set_header Accept-Encoding $http_accept_encoding;
+    # For a separate private origin, add the protected header include here.
+    # Keep all proxy_set_header directives at the same configuration level.
     proxy_buffering off;
+    proxy_cache off;
     proxy_read_timeout 180s;
     proxy_ignore_client_abort off;
-    gzip on;
-    gzip_types application/json application/x-ndjson;
-    gzip_comp_level 2;
+    gzip off;
 
     location = /api/search {
         limit_req zone=spire_search_rate burst=6 nodelay;

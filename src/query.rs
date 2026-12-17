@@ -1,6 +1,6 @@
 //! Validated, recursively scoped predicates. An unbound "any" on two leaves
 //! may match two different seats. A Players node binds its entire subtree.
-use crate::{catalog::*, engine::Run};
+use crate::{catalog::*, engine::Run, merchant::Section};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,7 +37,7 @@ fn common() -> String {
     "Common".into()
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub kind: Kind,
@@ -63,7 +63,7 @@ pub struct Rule {
     pub children: Vec<Rule>,
 }
 impl Rule {
-    fn personal(&self) -> bool {
+    pub(crate) fn personal(&self) -> bool {
         matches!(
             self.kind,
             Opening
@@ -362,10 +362,11 @@ impl Rule {
         match self.kind {
             Map => 0,
             Opening => 1,
-            Card | Potion | Gold => 2,
-            Chest => 3,
+            Card | Potion | Gold | ShopPotion => 2,
+            Event if self.act == 1 => 3,
+            Chest | ShopRelic => 3,
             Shop | Relic | Capsule => 4,
-            ShopCard | ShopPotion | ShopRelic => 6,
+            ShopCard => 6,
             All | Any | Players | Not => self.children.iter().map(Self::cost).min().unwrap_or(5),
             _ => 5,
         }
@@ -431,19 +432,29 @@ impl Rule {
         run.can_pick() && self.eval(run, None)
     }
 
+    // Result cards only show the opening and act summary. Keep group
+    // membership in the caller's order before prioritizing the search tree.
+    pub(crate) fn collect_groups(&self, out: &mut Vec<Self>) {
+        if self.kind == Players {
+            out.push(self.clone());
+        } else {
+            for child in &self.children {
+                child.collect_groups(out);
+            }
+        }
+    }
+
+    pub(crate) fn matching_seats<'a>(&'a self, r: &'a Run<'_>) -> impl Iterator<Item = usize> + 'a {
+        (0..r.party.players.len()).filter(|&i| self.children.iter().all(|c| c.eval(r, Some(i))))
+    }
+
     fn eval(&self, r: &Run<'_>, seat: Option<usize>) -> bool {
         let seats = 0..r.party.players.len();
         match self.kind {
             All => self.children.iter().all(|c| c.eval(r, seat)),
             Any => self.children.iter().any(|c| c.eval(r, seat)),
             Not => !self.children[0].eval(r, seat),
-            Players => {
-                seats
-                    .filter(|&i| self.children.iter().all(|c| c.eval(r, Some(i))))
-                    .take(self.min)
-                    .count()
-                    >= self.min
-            }
+            Players => self.matching_seats(r).take(self.min).count() >= self.min,
             _ if self.personal() => {
                 if let Some(i) = seat {
                     return self.player(r, i);
@@ -456,14 +467,14 @@ impl Rule {
             }
             Map => r.map() == self.value.as_str(),
             Chest => r.chests()[self.act - 1].contains(&self.value.as_str()),
+            Event => self.window(r.events(self.act)),
             _ => {
-                let a = &r.acts()[self.act - 1];
+                let a = r.act(self.act);
                 match self.kind {
                     Boss => a.bosses.contains(&self.value.as_str()),
                     Ancient => a.ancient == self.value.as_str(),
                     Elite => self.window(&a.elites),
                     Enemy => self.window(&a.enemies),
-                    Event => self.window(&a.events),
                     _ => false,
                 }
             }
@@ -481,27 +492,24 @@ impl Rule {
             Opening => r.offer(i).contains(&self.value.as_str()),
             Capsule => r.capsule(i).contains(&self.value.as_str()),
             ShopCard | ShopPotion | ShopRelic => {
-                let Some(stock) = r.merchant(i) else {
-                    return false;
+                let section = match self.kind {
+                    ShopCard => Section::Cards,
+                    ShopRelic => Section::Relics,
+                    _ => Section::Potions,
                 };
-                let items = match self.kind {
-                    ShopCard => stock.cards.as_slice(),
-                    ShopRelic => stock.relics.as_slice(),
-                    _ => stock.potions.as_slice(),
-                };
-                items[self.from - 1..self.to].iter().any(|a| {
+                let items = r.shelf(i, section);
+                items.iter().take(self.to).skip(self.from - 1).any(|a| {
                     a.id == self.value
                         && (!self.on_sale || a.sale)
                         && self.max_price.is_none_or(|price| a.cost <= price)
                 })
             }
-            Shop => self.window(&r.bags(i)["Shop"]),
+            Shop => self.window(r.shop_order(i)),
             Relic => self.window(&r.bags(i)[self.tier.as_str()]),
             Card | Potion | Gold => {
                 let id = self.value.as_str();
-                r.fights(i)[self.from - 1..self.to]
-                    .iter()
-                    .any(|b| match self.kind {
+                r.with_fights(i, self.to, |fights| {
+                    fights[self.from - 1..].iter().any(|b| match self.kind {
                         Card => {
                             b.cards.contains(&id) || b.extra_cards.is_some_and(|v| v.contains(&id))
                         }
@@ -512,6 +520,7 @@ impl Rule {
                             _ => b.potion_id == Some(id),
                         },
                     })
+                })
             }
             _ => false,
         }
