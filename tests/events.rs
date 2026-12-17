@@ -31,7 +31,7 @@ fn eligibility_depends_on_build_region_and_party() {
         );
     }
     let data = Version::Beta115.data();
-    assert_eq!(data.event_rules.len(), 32);
+    assert_eq!(data.event_rules.len(), 33);
     assert!(
         data.event_rules
             .keys()
@@ -48,6 +48,7 @@ fn eligibility_depends_on_build_region_and_party() {
             "Symbiote",
             "RanwidTheElder",
             "PotionCourier",
+            "RelicTrader",
         ],
         vec!["TheLegendsWereTrue"],
         vec![
@@ -64,8 +65,8 @@ fn eligibility_depends_on_build_region_and_party() {
     for size in 1..=4 {
         let p = party(Version::Beta115, size);
         for (act, map, max) in [
-            (1, "Overgrowth", 23),
-            (1, "Underdocks", 22),
+            (1, "Overgrowth", 22),
+            (1, "Underdocks", 21),
             (2, "Hive", 28),
             (3, "Glory", 20),
         ] {
@@ -101,7 +102,7 @@ fn eligibility_depends_on_build_region_and_party() {
 
 #[test]
 fn event_candidates_preserve_shuffle_and_unknown_conditions() {
-    for (seed, len) in [("CX79FHSKHB1L", 22), ("R93J1P8CQA34", 23)] {
+    for (seed, len) in [("CX79FHSKHB1L", 21), ("R93J1P8CQA34", 22)] {
         let mut p = party(Version::Beta115, 3);
         if seed == "R93J1P8CQA34" {
             p.players = vec!["Ironclad".into(); 2];
@@ -112,7 +113,7 @@ fn event_candidates_preserve_shuffle_and_unknown_conditions() {
         let raw = &reference.acts()[0].events;
         let kept: Vec<_> = raw
             .iter()
-            .filter(|s| p.version.data().event_allowed(s, 1, true))
+            .filter(|s| p.version.data().event_allowed(s, 1, true, None))
             .copied()
             .collect();
         assert_eq!(kept.len(), len);
@@ -121,7 +122,7 @@ fn event_candidates_preserve_shuffle_and_unknown_conditions() {
             q.validate(&p).unwrap();
             assert!(q.matches(&run));
         }
-        if len == 22 {
+        if len == 21 {
             assert_eq!(raw[3], "DollRoom");
             assert_eq!(raw[4], "StoneOfAllTime");
             assert_eq!(raw[5], "UnrestSite");
@@ -130,9 +131,55 @@ fn event_candidates_preserve_shuffle_and_unknown_conditions() {
             assert!(rule(json!({"kind":"event","value":"DollRoom","from":4,"to":4})).matches(&run));
             assert!(event("MorphicGrove", 1, 1).matches(&run));
             assert!(!event("UnrestSite", 1, 6).matches(&run));
-            assert!(!event(kept[21], 1, 23).matches(&run));
+            assert!(!event(kept[20], 1, 22).matches(&run));
         }
         assert_eq!(run.summary(), reference.summary());
+    }
+}
+
+#[test]
+fn act_three_ancients_filter_before_counting() {
+    for n in 1..=4 {
+        let p = party(Version::Beta115, n);
+        for (ancient, id) in [
+            ("Tanx", "ShrineOfTheWarlord"),
+            ("Nonupeipe", "ThermaeNonupeipe"),
+        ] {
+            let pair = |kind: &str| {
+                rule(json!({"kind":"all","children":[
+                    {"kind":"ancient","value":ancient,"act":3},
+                    {"kind":kind,"value":id,"act":3}
+                ]}))
+            };
+            assert!(pair("eventstatic").validate(&p).is_err());
+            pair("event").validate(&p).unwrap();
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..200 {
+            let code = format!("TEST{i:08}");
+            let raw = Run::new(&code, &p);
+            let third = raw.acts()[2];
+            seen.insert(third.ancient);
+            let mut pos = 0;
+            let lazy = Run::new(&code, &p);
+            for &id in &third.events {
+                let blocked = matches!(
+                    (third.ancient, id),
+                    ("Tanx", "ShrineOfTheWarlord") | ("Nonupeipe", "ThermaeNonupeipe")
+                );
+                if blocked {
+                    assert!(
+                        !rule(json!({"kind":"eventstatic","act":3,"value":id,"to":19}))
+                            .matches(&lazy)
+                    );
+                } else if p.version.data().event_allowed(id, 3, p.multi(), None) {
+                    pos += 1;
+                    assert!(event(id, 3, pos).matches(&lazy));
+                }
+            }
+            assert_eq!(third.events, lazy.acts()[2].events);
+        }
+        assert_eq!(seen.len(), 4);
     }
 }
 
@@ -151,5 +198,5 @@ fn event_maps_do_not_leak_through_alternatives_or_negation() {
             .validate(&p)
             .is_err()
     );
-    assert!(event("PunchOff", 1, 23).validate(&p).is_err());
+    assert!(event("PunchOff", 1, 22).validate(&p).is_err());
 }

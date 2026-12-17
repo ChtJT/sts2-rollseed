@@ -38,6 +38,23 @@ async function simulate(request, options = {}) {
 }
 
 async function run() {
+  const pool=(seeds,done=false)=>({...record(first,0,seeds.length,seeds,done?'limit':undefined),cached:seeds.length});
+  const cached=['ABCDEF123456','ZZZZZZ123456','000000000005'];
+  const hot=await simulate(()=>stream(pool(cached,true)),{query:{start:''}});
+  assert.deepEqual(hot.results,cached);
+  assert.equal(hot.s.scanned,0);
+  assert.equal(hot.s.cached,3);
+  assert.equal(hot.s.next,first);
+  const partial=await simulate((body,i)=>i===1?stream(pool(cached.slice(0,2))):stream(record(body.start,1,1,[first],'limit')),{query:{start:''}});
+  assert.deepEqual(partial.results,[...cached.slice(0,2),first]);
+  assert.deepEqual(partial.calls.map(q=>[q.start,q.limit]),[['',3],[first,1]]);
+  assert.equal(partial.s.scanned,1);
+  assert.equal(partial.s.cached,2);
+  const sparse=await simulate(()=>stream(pool([cached[0]]),record(first,4,1,[],'budget',10000000)),{query:{start:''}});
+  assert.equal(sparse.s.tier,'gpu_reserved');
+  await assert.rejects(simulate(()=>stream(pool(cached,true))),/种子池/);
+  await assert.rejects(simulate(()=>stream(pool(cached,true)),{query:{start:'',fresh:true}}),/种子池/);
+  await assert.rejects(simulate(()=>stream(pool([cached[0],cached[0]])),{query:{start:''}}),/种子池/);
   assert.equal(advance(first,2),'000000000000');
   assert.equal(advance('00000000000H',1),'00000000000J');
   assert.equal(retryAfter('3'),3000);

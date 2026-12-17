@@ -21,7 +21,7 @@ curl --no-buffer -H 'Content-Type: application/json' -H 'X-SpireLens: 1' \
   --data-binary @examples/merchant.json http://127.0.0.1:52784/api/search
 ```
 
-[完整参数与示例](query.md)适用于桌面和服务两种模式。服务端统一调度线程，请将 `workers` 设为 0 或省略。浏览器用 `GET /api/catalog` 返回的 `service` 读取实际限制。超出单次预算或结果上限时返回 HTTP 400，超过并发上限时返回 HTTP 429。可稍后使用原查询与最近的断点重试。每次请求都是独立计算，重试时要保留队伍、版本、进度、领取与条件。
+[完整参数与示例](query.md)适用于桌面和服务两种模式。服务端统一调度线程，请将 `workers` 设为 0 或省略。浏览器用 `GET /api/catalog` 返回的 `service` 读取实际限制。超出单次预算或结果上限时返回 HTTP 400，超过并发上限时返回 HTTP 429。可稍后使用原查询与最近的断点重试。重试时要保留队伍、版本、进度、领取与条件。
 
 | 服务参数 | 默认 | 作用 |
 | --- | --- | --- |
@@ -32,11 +32,33 @@ curl --no-buffer -H 'Content-Type: application/json' -H 'X-SpireLens: 1' \
 | `--slice-cpu-ms` | 5000 | 每次请求的计算线程时间预算，1–10000 毫秒 |
 | `--slice-wall-ms` | 20000 | 每次请求的实际时间预算，1–30000 毫秒 |
 | `--default-version` | 0.115.0 | 网页初始规则。仅影响未指定版本的目录请求，不改变旧版查询 JSON 的语义 |
+| `--cache-mb` | 64 | 0–128 MiB。0 关闭种子池、同查询合并和详情缓存，用于纯 CPU 对照 |
+| `--cache-file` | 未设置 | 可选种子池快照文件。省略则只驻内存，0 MiB 时不读写 |
 | `--origin` | 未设置 | 反向代理的完整 HTTPS 来源，包含非默认端口，不带路径或末尾斜杠 |
 | `--bind` | 127.0.0.1 | 可显式指定单个私网 IPv4 地址或 100.64.0.0/10 地址，必须同时设置来源和回源密钥 |
 | `--proxy-secret-file` | 未设置 | 回源密钥文件，须指定 HTTPS 来源。服务启动时读取一次 |
 
 客户端省略 `limit`、`budget` 时默认请求 10 条和 10 万颗。若管理员下调上限，客户端应显式填写不超过上限的值。服务使用固定大小的计算线程池。每个搜索同一时刻最多提交一小批计算，繁忙时各房间轮流计算，空闲时同一房间可使用多个线程。读取缓慢的客户端等待网络写入时不会占住计算线程。关闭连接后会停止继续调度。
+
+## 缓存和并发合并
+
+在 `serve` 中，种子池按程序版本、规则目录指纹、游戏构建、完整席位顺序、角色、进阶、指定领取、各席卡牌解锁、进店时机和规范化条件树隔离。可交换的子条件排序去重，原始事件与候选事件保留不同类型。每组保留最多 32 个种子号，按最近访问顺序淘汰，轮换取用。读取时由完整条件重新判定。无命中不写入。指定起点、手动换批和断点续搜只回写新命中。详见[首帧语义](query.md#读取在线搜索进度)。
+
+相同新查询可以共享一次扫描。预算、数量、返回格式和席位分组输出次序也要一致。每个订阅者均占并发名额。共享任务最多保留 512 帧、8 MiB 的回放，后续加入者共享已生成的数据。每个连接的发送队列仅保留两条待发送字符串，写队列连续阻塞 10 秒时停止转发。最后一个连接断开后，当前小批结束即停止。尚未退出的共享任务也受容量上限约束。
+
+种子池使用缓存预算的三分之一。单种分析独立按版本、规则、完整队伍和归一化种子缓存 JSON，最多占预算的一半、32 MiB、5,000 项中的先到上限。以上是缓存计量，线程、传输、分配器和临时快照会占额外内存。单种详情、请求正文、玩家身份和 IP 不写入种子池文件。查询摘要可由已知条件重算，快照应作为私有数据保护。
+
+持久化示例可在服务参数后加 `--cache-mb 64 --cache-file /var/lib/spirelens/seeds.jsonl`。在 systemd 服务中设置以下属性，确保只有一个正式实例写该文件。滚动发布和压测实例省略文件参数。
+
+```ini
+[Service]
+StateDirectory=spirelens
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+```
+
+程序在同一目录独占创建临时文件，写完校验和、同步后原子替换。单个快照不超过 `--cache-mb`，预留新旧两个文件的磁盘空间。读取时校验格式、大小、规则版本和 SHA-256，任一失败从空缓存启动。后台合并写盘，间隔随规模调整为约 1–60 秒，失败时继续提供内存缓存。进程退出前尚未写入的命中可能在重启时丢失，不影响重新搜索。
 
 ## 分段、断点和网络
 
@@ -57,7 +79,9 @@ curl --no-buffer -H 'Content-Type: application/json' -H 'X-SpireLens: 1' \
 
 使用非特权账户运行。按[示例 Nginx 配置](../deploy/nginx.conf.example)设置真实域名、证书和私钥路径，在 Nginx 的 `http` 块中引入，先做配置检查。只对外提供 HTTPS 入口。反向代理需保留原始 Host，关闭响应缓冲以便及时返回搜索进度，并在客户端断开时停止上游请求。参见 [Nginx 反向代理文档](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)及 [HTTPS 配置](https://nginx.org/en/docs/http/configuring_https_servers.html)。
 
-示例按直接访问网站的浏览器设置了每 IP 最多 4 个同时搜索和请求频率限制。公司网络、校园网、CDN 或自有服务转发可能让多名用户共用同一来源。此时宜在能识别用户的入口按账号或房间限流，并相应调整示例配置。参见 [Nginx 请求频率限制](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html)和[连接数限制](https://nginx.org/en/docs/http/ngx_http_limit_conn_module.html)。
+示例把搜索、详情、目录和静态文件纳入同一来源配额，每 IP 平均每秒 5 个请求、突发 12 个、同时处理最多 16 个。经 CDN 转发时，仅从已验证的代理地址还原客户端 IP。公司或校园网络中多人可能共用 IP，必要时在入口增加账号配额。参见 [Nginx 请求频率限制](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html)和[连接数限制](https://nginx.org/en/docs/http/ngx_http_limit_conn_module.html)。
+
+**资源限制**　服务读入请求前就为搜索或分析预留名额，正文最大 64 KiB，请求读取和非流式处理的超时为 15 秒。分析并发独立限制为计算线程数的四倍，最少 4、最多 16。续搜、换批和缓存命中同样受限。网页的十分钟续搜窗口只管理单轮交互，多次请求仍可能累积耗时。建议同时监控 429、出站字节、CPU 和磁盘占用，在代理及托管平台设置流量告警和额度保护。单 IP 限制无法覆盖所有分布式来源。参见 [OWASP API4 资源消耗风险](https://owasp.org/API-Security/editions/2023/en/0xa4-unrestricted-resource-consumption/)。
 
 服务检查 Host、存在时的 Origin 和 POST 请求头。任何直接客户端都能填写这些头。需要限制访问者时应在入口配置身份认证。计算服务没有账号、计费、持久队列或跨实例进度存储。原始历史文件、角色身份和路线不会上传，站点会收到查询所需的设置与种子。建议避免记录请求正文。
 
@@ -83,3 +107,5 @@ curl --no-buffer -H 'Content-Type: application/json' -H 'X-SpireLens: 1' \
 在源码目录运行 `python3 scripts/check-service.py ./target/release/spirelens` 可测试站点隔离、超额拒绝、取消回收、单种分析与多人查询。运行 `scripts/load-test.py` 会单独启动短期回环进程，无法将流量定向到外部站点。模拟进程接受标准人数以及正好 8 个模拟席位，并在八席结果中返回 `simulation: true`。该选项不能和 `--origin` 一起使用。
 
 加 `--proxy` 可用临时密钥核对回源鉴权。加 `--full-capacity` 可连续两次占满默认的 96 个搜索名额，检查第 97 个请求收到 429、单种分析仍然可用以及断开后的名额回收。接入 100 房时需将 `--capacity` 调到至少 100。
+
+用 `python3 scripts/check-cache.py ./target/release/spirelens --threads 3 --rooms 100 --cache-mb 64` 检查版本和席位隔离、合并、断开回收、重启恢复与异常降级。脚本只操作自身创建的回环服务和临时目录。

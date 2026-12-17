@@ -176,7 +176,7 @@ pub struct MerchantPools {
     pub multi: Pools,
     pub excluded: Vec<String>,
 }
-/// Only act and party size are known before a route is played. Notes on
+/// Act, party size and ancient are known before a route is played. Notes on
 /// gold, health, cards or inventories never remove an event from a search.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -184,6 +184,8 @@ pub struct EventRule {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub acts: Vec<usize>,
     pub solo: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub blocked_by: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
 }
@@ -204,24 +206,32 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    pub fn event_allowed(&self, id: &str, act: usize, multi: bool) -> bool {
+    pub fn event_allowed(&self, id: &str, act: usize, multi: bool, ancient: Option<&str>) -> bool {
         self.event_rules.get(id).is_none_or(|rule| {
-            (!rule.solo || !multi) && (rule.acts.is_empty() || rule.acts.contains(&act))
+            (!rule.solo || !multi)
+                && (rule.acts.is_empty() || rule.acts.contains(&act))
+                && ancient.is_none_or(|a| a != rule.blocked_by)
         })
     }
 
-    pub fn candidate_count(&self, region: &Region, act: usize, multi: bool) -> usize {
+    pub fn candidate_count(
+        &self,
+        region: &Region,
+        act: usize,
+        multi: bool,
+        ancient: Option<&str>,
+    ) -> usize {
         region
             .events
             .iter()
-            .filter(|id| self.event_allowed(id, act, multi))
+            .filter(|id| self.event_allowed(id, act, multi, ancient))
             .count()
     }
 
     /// The ancient may have consumed a forbidden event, leaving every
     /// allowed item in the raw queue. Do not subtract a second position.
     pub fn event_max(&self, region: &Region, act: usize, multi: bool) -> usize {
-        self.candidate_count(region, act, multi)
+        self.candidate_count(region, act, multi, None)
             .min(region.events.len() - 1)
     }
 }

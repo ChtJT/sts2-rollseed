@@ -60,6 +60,8 @@ pub struct Request {
     pub workers: usize,
     #[serde(default)]
     pub compact: bool,
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -71,6 +73,10 @@ pub struct Progress {
     pub next: String,
     pub scanned: usize,
     pub found: usize,
+    /// Hits returned from the pool, outside the contiguous scan interval.
+    /// Only present on the first frame when we actually reused a seed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached: Option<usize>,
     pub milliseconds: u128,
     pub results: Vec<Value>,
     pub done: bool,
@@ -128,6 +134,7 @@ pub struct Scan {
     timer: Instant,
     scanned: usize,
     found: usize,
+    cached: usize,
     last: u128,
     slice_size: usize,
     results: Vec<Value>,
@@ -160,6 +167,7 @@ impl Scan {
             timer: Instant::now(),
             scanned: 0,
             found: 0,
+            cached: 0,
             last: 0,
             slice_size: 128,
             results: Vec::new(),
@@ -177,6 +185,59 @@ impl Scan {
         self
     }
 
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+    pub fn groups(&self) -> &[Rule] {
+        &self.groups
+    }
+    pub fn can_reuse(&self) -> bool {
+        !self.request.fresh && self.request.start.trim().is_empty()
+    }
+
+    fn snapshot(q: &Request, groups: &[Rule], run: &Run<'_>) -> Value {
+        if !q.compact {
+            return run.summary();
+        }
+        let seats = groups
+            .iter()
+            .map(|g| g.matching_seats(run).collect())
+            .collect();
+        run.preview(seats)
+    }
+
+    /// Only service leaders can receive a pool. Recheck each result with
+    /// the full query and render it using this caller's original group order.
+    /// A hit inside the requested interval is left for the scanner to emit.
+    pub fn reuse(&mut self, codes: &[[u8; 12]]) {
+        if !self.can_reuse() || self.scanned != 0 || self.found != 0 {
+            return;
+        }
+        let end = self.base.at(self.request.budget);
+        let start = self.base.at(0);
+        for code in codes {
+            if self.found >= self.request.limit {
+                break;
+            }
+            if (start < end && start <= *code && *code < end)
+                || (start > end && (*code >= start || *code < end))
+            {
+                continue;
+            }
+            if !code.iter().all(|c| ALPHABET.contains(c)) {
+                continue;
+            }
+            let code = std::str::from_utf8(code).unwrap();
+            let run = Run::new(code, &self.request.party);
+            if self.request.filter.matches(&run) {
+                self.results
+                    .push(Self::snapshot(&self.request, &self.groups, &run));
+                self.found += 1;
+            }
+        }
+        self.cached = self.found;
+    }
+
     fn report(&mut self, stop: Option<&'static str>) -> Progress {
         self.last = self.timer.elapsed().as_millis();
         let done = stop.is_some();
@@ -187,6 +248,7 @@ impl Scan {
             next: self.base.string(self.scanned),
             scanned: self.scanned,
             found: self.found,
+            cached: (self.scanned == 0 && self.cached > 0).then_some(self.cached),
             milliseconds: self.last,
             results: std::mem::take(&mut self.results),
             done,
@@ -198,7 +260,8 @@ impl Scan {
                 .map(|w| w.estimated),
             cpu_ms: final_window.map(|w| w.used.as_millis()),
             tier_hint: final_window.map(|w| {
-                if self.found == 0
+                if self.found == self.cached
+                    && self.scanned > 0
                     && self.last * u128::from(w.estimated) > self.scanned as u128 * AUTO_MS as u128
                 {
                     "gpu_reserved"
@@ -212,7 +275,7 @@ impl Scan {
 
     pub fn initial(&mut self) -> Progress {
         self.timer = Instant::now();
-        self.report(None)
+        self.report((self.found == self.request.limit).then_some("limit"))
     }
 
     /// Preserve traversal order across both execution paths. The cursor
@@ -227,18 +290,6 @@ impl Scan {
             return Some(self.report(Some("wall_slice")));
         }
         let q = &self.request;
-        let snapshot = |run: &Run<'_>| {
-            if q.compact {
-                let seats: Vec<Vec<usize>> = self
-                    .groups
-                    .iter()
-                    .map(|g| g.matching_seats(run).collect())
-                    .collect();
-                run.preview(seats)
-            } else {
-                run.summary()
-            }
-        };
         let chunk = if parallel && self.scanned != 0 {
             2048
         } else {
@@ -283,8 +334,11 @@ impl Scan {
                     let i = self.scanned;
                     self.scanned += 1;
                     if matched {
-                        self.results
-                            .push(snapshot(&Run::new(&self.base.string(i), &q.party)));
+                        self.results.push(Self::snapshot(
+                            q,
+                            &self.groups,
+                            &Run::new(&self.base.string(i), &q.party),
+                        ));
                         self.found += 1;
                         if self.found == q.limit {
                             break;
@@ -307,7 +361,7 @@ impl Scan {
                     let code = std::str::from_utf8(&bytes).unwrap();
                     let run = Run::new(code, &q.party);
                     if q.filter.matches(&run) {
-                        self.results.push(snapshot(&run));
+                        self.results.push(Self::snapshot(q, &self.groups, &run));
                         self.found += 1;
                     }
                 }
@@ -391,12 +445,15 @@ pub struct Inspection {
     pub party: Party,
 }
 impl Inspection {
+    pub fn normalized_seed(&self, simulation: bool) -> Result<String, String> {
+        self.party.check_for_simulation(simulation)?;
+        normalize(&self.seed)
+    }
     pub fn inspect(&self) -> Result<Value, String> {
         self.inspect_for_simulation(false)
     }
     pub fn inspect_for_simulation(&self, simulation: bool) -> Result<Value, String> {
-        self.party.check_for_simulation(simulation)?;
-        let code = normalize(&self.seed)?;
+        let code = self.normalized_seed(simulation)?;
         let run = Run::new(&code, &self.party);
         if !run.can_pick() {
             return Err("未提供指定的开局遗物。清除领取设置后可重新分析。".into());

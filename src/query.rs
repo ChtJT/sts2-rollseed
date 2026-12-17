@@ -170,7 +170,7 @@ impl Rule {
             Event => self.from < region.events.len() && region.events.contains(&self.value),
             EventStatic => {
                 region.events.contains(&self.value)
-                    && data.event_allowed(&self.value, self.act, party.multi())
+                    && data.event_allowed(&self.value, self.act, party.multi(), None)
                     && self.from <= data.event_max(region, self.act, party.multi())
             }
             Elite => region.elite.contains(&self.value),
@@ -318,7 +318,7 @@ impl Rule {
             if data.event_rules.is_empty() {
                 return Err("本版本没有事件前提数据，请改查原始事件队列。".into());
             }
-            if !data.event_allowed(&self.value, self.act, p.multi()) {
+            if !data.event_allowed(&self.value, self.act, p.multi(), None) {
                 return Err(format!(
                     "当前幕数或队伍人数不满足「{}」的事件前提。",
                     self.value
@@ -476,6 +476,17 @@ impl Rule {
             if ancient.contains("Darv") && std::mem::replace(&mut darv, true) {
                 return Err("第二幕与第三幕不能同时出现 Darv。".into());
             }
+            if act == 3
+                && let Some(&name) = ancient.first()
+            {
+                let data = p.version.data();
+                let max = data.candidate_count(&data.maps["Glory"], 3, p.multi(), Some(name));
+                for r in rules.iter().filter(|r| r.kind == EventStatic && r.act == 3) {
+                    if !data.event_allowed(&r.value, 3, p.multi(), Some(name)) || r.from > max {
+                        return Err("第三幕先古与所选事件候选或位置互相冲突。".into());
+                    }
+                }
+            }
             if targets(Chest).len() > p.players.len() {
                 return Err(format!("第 {act} 幕宝箱的不同遗物数不能超过队伍人数。"));
             }
@@ -620,9 +631,10 @@ impl Rule {
             EventStatic => {
                 let data = r.party.version.data();
                 let multi = r.party.multi();
+                let ancient = (self.act == 3).then(|| r.act(3).ancient);
                 r.events(self.act)
                     .iter()
-                    .filter(|id| data.event_allowed(id, self.act, multi))
+                    .filter(|id| data.event_allowed(id, self.act, multi, ancient))
                     .take(self.to)
                     .skip(self.from - 1)
                     .any(|id| *id == self.value.as_str())

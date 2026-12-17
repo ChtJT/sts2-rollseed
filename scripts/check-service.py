@@ -128,6 +128,9 @@ def check_proxy():
         refused("--bind", "100.64.1.1", "--proxy-secret-file", str(path))
         refused("--simulate-eight", *args)
         refused("--default-version", "0.999.9", *args)
+        refused("--cache-mb", "129", *args)
+        refused("--cache-file", str(path), *args)
+        assert path.read_bytes() == (key+"\n").encode()
         for flag, high in [("--slice-cpu-ms",10001), ("--slice-wall-ms",30001)]:
             for n in [0, high]:
                 refused(flag, str(n), *args)
@@ -141,7 +144,7 @@ def check_proxy():
             call(port, "/", host=HOST, origin="https://invalid.example", secret=key, status=403)
             call(port, "/", host="invalid.example", origin=SITE, secret=key, status=403)
             cfg["secret"] = key
-            for path in ["/", "/app.js", "/style.css", "/tower.svg", "/history.js", "/search.js", "/api/catalog"]:
+            for path in ["/", "/app.js", "/style.css", "/tower.svg", "/history.js", "/search.js", "/route.js", "/api/catalog"]:
                 raw = call(port, path, **cfg)
                 assert key.encode() not in raw
                 assert gzip.decompress(call(port, path, encoding="gzip", **cfg)) == raw
@@ -253,7 +256,8 @@ def main():
         call(port, "/api/inspect", eight, **cfg, status=400)
         call(port, "/api/search", MERCHANT, **cfg, status=403, header=False)
         for q in (dict(MERCHANT, workers=1), dict(MERCHANT, budget=10000001), dict(MERCHANT, limit=11)):
-            call(port, "/api/search", q, **cfg, status=400)
+            for cursor, fresh in [("",False), ("",True), (MERCHANT["start"],False)]:
+                call(port, "/api/search", dict(q,start=cursor,fresh=fresh), **cfg, status=400)
         normal = search(port, MERCHANT, **cfg)[-1]
         assert normal["results"] == desktop and "first_queue_us" not in normal
         assert normal["stop_reason"] == "limit" and normal["tier_hint"] == "cpu"
@@ -262,7 +266,8 @@ def main():
         long["filter"] = dict(long["filter"], min=3)
         conn, res = send(port, "/api/search", long, **cfg)
         assert res.status == 200 and json.loads(res.readline())["scanned"] == 0
-        call(port, "/api/search", MERCHANT, **cfg, status=429)
+        for cursor, fresh in [("",False), ("",True), (normal["next"],False)]:
+            call(port, "/api/search", dict(MERCHANT,start=cursor,fresh=fresh), **cfg, status=429)
         one = dict(seed=MERCHANT["start"], party=MERCHANT["party"])
         assert json.loads(call(port, "/api/inspect", one, **cfg)) == desktop[0]
         res.close()

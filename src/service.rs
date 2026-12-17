@@ -1,5 +1,9 @@
 //! Optional shared service. No public socket or public origin is enabled by
 //! default. A local reverse proxy terminates HTTPS for a configured host.
+use crate::{
+    cache::{self, Cache},
+    flight::{Flights, Output},
+};
 use axum::http::{HeaderMap, Uri, header};
 use serde::Serialize;
 use spirelens::search::{Progress, Request as Query, Scan, max_workers};
@@ -8,7 +12,10 @@ use std::{
     net::Ipv4Addr,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 use subtle::ConstantTimeEq;
@@ -52,6 +59,8 @@ pub struct Options {
     origin: Option<String>,
     bind: Option<Ipv4Addr>,
     secret_file: Option<PathBuf>,
+    cache_mb: Option<usize>,
+    cache_file: Option<PathBuf>,
 }
 
 impl Options {
@@ -72,6 +81,10 @@ impl Options {
             "--origin" => self.origin = Some(next()?),
             "--bind" => self.bind = Some(next()?.parse().map_err(|_| "请指定私网 IPv4 地址")?),
             "--proxy-secret-file" => self.secret_file = Some(next()?.into()),
+            "--cache-file" => self.cache_file = Some(next()?.into()),
+            "--cache-mb" => {
+                self.cache_mb = Some(next()?.parse().map_err(|_| "--cache-mb 需要非负整数")?)
+            }
             "--threads" => self.limits.threads = num(next()?)?,
             "--capacity" => self.limits.capacity = num(next()?)?,
             "--max-budget" => self.limits.max_budget = num(next()?)?,
@@ -86,6 +99,12 @@ impl Options {
 
     pub fn build(self) -> Result<Arc<Service>, String> {
         let limits = self.limits;
+        if let (Some(secret), Some(cache)) = (&self.secret_file, &self.cache_file)
+            && (secret == cache
+                || matches!((secret.canonicalize(),cache.canonicalize()),(Ok(a),Ok(b)) if a==b))
+        {
+            return Err("缓存文件与回源密钥文件必须分开。".into());
+        }
         let bind = self.bind.unwrap_or(Ipv4Addr::LOCALHOST);
         if !allowed_ip(bind) {
             return Err("只能绑定 127.0.0.1、IPv4 私网或 100.64.0.0/10 内的地址。".into());
@@ -133,6 +152,10 @@ impl Options {
             host,
             origin: self.origin,
             slots: Arc::new(Semaphore::new(limits.capacity)),
+            inspect_slots: Arc::new(Semaphore::new((limits.threads * 4).clamp(4, 16))),
+            cache: Cache::open(self.cache_mb.unwrap_or(64), self.cache_file)?,
+            jobs: AtomicUsize::new(0),
+            flights: Flights::new(limits.capacity),
             limits,
             pool,
         }))
@@ -188,7 +211,11 @@ pub struct Service {
     origin: Option<String>,
     host: Option<String>,
     slots: Arc<Semaphore>,
+    inspect_slots: Arc<Semaphore>,
     pool: rayon::ThreadPool,
+    pub cache: Option<Cache>,
+    jobs: AtomicUsize,
+    flights: Flights,
 }
 pub type App = Option<Arc<Service>>;
 pub type Sender = mpsc::Sender<Result<String, Infallible>>;
@@ -229,6 +256,9 @@ impl Service {
     pub fn reserve(&self) -> Option<OwnedSemaphorePermit> {
         self.slots.clone().try_acquire_owned().ok()
     }
+    pub fn reserve_inspection(&self) -> Option<OwnedSemaphorePermit> {
+        self.inspect_slots.clone().try_acquire_owned().ok()
+    }
     pub fn prepare(&self, q: Query) -> Result<Scan, String> {
         if q.workers != 0 {
             return Err("服务统一分配 CPU，请将 workers 设为 0 或省略。".into());
@@ -243,26 +273,82 @@ impl Service {
             .map(|s| s.with_time_limits(self.limits.slice_cpu_ms, self.limits.slice_wall_ms))
     }
 
-    /// At most one queued slice per request. A slow HTTP reader waits in an
+    pub fn start(
+        self: Arc<Self>,
+        permit: OwnedSemaphorePermit,
+        scan: Scan,
+        tx: Sender,
+    ) -> Option<&'static str> {
+        let key = self.cache.as_ref().map(|_| cache::search_key(&scan));
+        let (output, slot, source) = if let Some(pool) = key.filter(|_| scan.can_reuse()) {
+            let Some(out) = self
+                .flights
+                .subscribe(cache::flight_key(pool, &scan), tx, permit)
+                .ok()?
+            else {
+                return Some("joined");
+            };
+            (out, None, "leader")
+        } else {
+            (Output::Direct(tx), Some(permit), "direct")
+        };
+        tokio::spawn(async move {
+            let _slot = slot;
+            self.run(scan, output, key).await;
+        });
+        Some(source)
+    }
+
+    /// At most one queued slice per independent scan. A slow HTTP reader waits in an
     /// async task and cannot block a CPU worker. The permit bounds both the
     /// number of queued scans and the size of outstanding result buffers.
-    pub async fn run(self: Arc<Self>, _permit: OwnedSemaphorePermit, mut scan: Scan, tx: Sender) {
+    async fn run(self: Arc<Self>, mut scan: Scan, tx: Output, key: Option<cache::Key>) {
+        struct Active<'a>(&'a AtomicUsize);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.jobs.fetch_add(1, Ordering::Relaxed);
+        let _active = Active(&self.jobs);
+        if let (Some(cache), Some(key)) = (&self.cache, key)
+            && scan.can_reuse()
+        {
+            let codes = cache.select(&key, scan.request().limit);
+            if !codes.is_empty() {
+                let (send, recv) = oneshot::channel();
+                let stream = tx.clone();
+                self.pool.spawn_fifo(move || {
+                    if stream.closed() {
+                        return;
+                    }
+                    if let Ok(value) = catch_unwind(AssertUnwindSafe(|| {
+                        scan.reuse(&codes);
+                        scan
+                    })) {
+                        let _ = send.send(value);
+                    }
+                });
+                let Ok(updated) = recv.await else { return };
+                scan = updated;
+            }
+        }
         let initial = scan.initial();
         let benchmark = initial.simulation;
         let mut first_queue_us = None;
         let mut total_queue_us = 0;
-        if tx.send(Ok(line(&initial))).await.is_err() {
+        if !tx.send(line(&initial)).await || initial.done {
             return;
         }
-        while !tx.is_closed() {
+        while !tx.closed() {
             let (send, recv) = oneshot::channel();
-            let active = self.limits.capacity - self.slots.available_permits();
+            let active = self.jobs.load(Ordering::Relaxed);
             let parallel = active < self.limits.threads;
             let stream = tx.clone();
             let submitted = benchmark.then(Instant::now);
             self.pool.spawn_fifo(move || {
                 let queued = submitted.map(|at| at.elapsed().as_micros());
-                if stream.is_closed() {
+                if stream.closed() {
                     return;
                 }
                 // A failed query closes only its own stream.
@@ -276,7 +362,7 @@ impl Service {
             });
             let Ok((next, progress, queued)) = recv.await else {
                 let _ = tx
-                    .send(Ok("{\"error\":\"计算中断，请从上次断点继续。\"}\n".into()))
+                    .send("{\"error\":\"计算中断，请从上次断点继续。\"}\n".into())
                     .await;
                 break;
             };
@@ -286,6 +372,9 @@ impl Service {
                 total_queue_us += micros;
             }
             if let Some(p) = progress {
+                if let (Some(cache), Some(key)) = (&self.cache, key) {
+                    cache.remember(key, &p.results);
+                }
                 let message = if let Some(first_queue_us) = first_queue_us.filter(|_| p.done) {
                     // Only the final, explicitly simulated record includes timing.
                     // The first and cumulative waits exclude socket backpressure.
@@ -306,7 +395,7 @@ impl Service {
                 } else {
                     line(&p)
                 };
-                if tx.send(Ok(message)).await.is_err() || p.done {
+                if !tx.send(message).await || p.done {
                     break;
                 }
             }
@@ -321,6 +410,23 @@ pub fn line(progress: &Progress) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inspections_and_searches_are_bounded_independently() {
+        let mut options = Options::default();
+        options.limits.threads = 1;
+        options.limits.capacity = 1;
+        let service = options.build().unwrap();
+        let search = service.reserve().unwrap();
+        let mut inspections: Vec<_> = (0..4)
+            .map(|_| service.reserve_inspection().unwrap())
+            .collect();
+        assert!(service.reserve_inspection().is_none());
+        assert!(service.reserve().is_none());
+        inspections.pop();
+        assert!(service.reserve_inspection().is_some());
+        drop(search);
+        assert!(service.reserve().is_some());
+    }
     #[test]
     fn private_addresses_only() {
         for addr in [

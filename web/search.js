@@ -36,7 +36,7 @@ const SpireSearch = (() => {
   function create(query, service, auto) {
     const autoMs = auto && service?.auto_ms > 0 ? Math.min(600000, service.auto_ms) : 0;
     return {
-      start:query.start, next:query.start, scanned:0, found:0, budget:query.budget, limit:query.limit,
+      start:query.start, next:query.start, scanned:0, found:0, cached:0, budget:query.budget, limit:query.limit,
       autoMs, elapsed:0, slices:0, estimated:null, eta:null, reason:'', tier:'', waiting:'',
       idleMs:service ? Math.max(45000, (service.slice_wall_ms || 0) + 15000) : 0
     };
@@ -46,8 +46,9 @@ const SpireSearch = (() => {
     s.elapsed = Math.max(0, Math.round(now - s.began));
     // Waiting for the network and other rooms counts towards the user's time.
     // Once a real match exists, prefer the observed rate over independence.
-    s.eta = s.scanned && s.elapsed && (s.found || s.estimated)
-      ? s.found ? s.elapsed / s.found : s.estimated * s.elapsed / s.scanned
+    const observed = s.found - s.cached;
+    s.eta = s.scanned && s.elapsed && (observed || s.estimated)
+      ? observed ? s.elapsed / observed : s.estimated * s.elapsed / s.scanned
       : null;
   }
   function commit(query, s, piece, p) {
@@ -55,12 +56,19 @@ const SpireSearch = (() => {
     if (p.version !== query.party.version || !Array.isArray(p.results) ||
         p.results.some(r => r.version !== p.version)) throw new Error('搜索数据不符合所选版本，已停止。');
     const first = piece.start == null;
+    // Reused seeds do not belong to the new scan interval. Only the
+    // zero-scan opening frame of a random, non-fresh request may carry them.
+    const reused = p.cached !== undefined;
+    if (reused && (!first || query.start || query.fresh || s.cached || p.scanned !== 0 ||
+        !Number.isSafeInteger(p.cached) || p.cached < 1 || p.cached !== p.results.length ||
+        p.results.some(r=>!valid(r.seed)) || new Set(p.results.map(r=>r.seed)).size !== p.cached ||
+        (p.done && p.found !== query.limit))) throw new Error('种子池进度无效，已停止。');
     if (piece.done || typeof p.done !== 'boolean' || !valid(p.start) ||
         (first ? query.start && p.start !== query.start : piece.start !== p.start) ||
         !Number.isSafeInteger(p.scanned) || p.scanned < piece.scanned || p.scanned > query.budget ||
         p.found !== piece.found + p.results.length || p.found > query.limit ||
-        p.results.length > p.scanned - piece.scanned || p.next !== advance(p.start, p.scanned) ||
-        (p.done && p.scanned < 1) || (!p.done && p.found === query.limit)) {
+        (!reused && p.results.length > p.scanned - piece.scanned) || p.next !== advance(p.start, p.scanned) ||
+        (p.done && p.scanned < 1 && !reused) || (!p.done && p.found === query.limit)) {
       throw new Error('搜索进度或断点不一致，已停止。');
     }
     // Ranges are shorter than one wrap of the 12-character counter. Compare
@@ -68,12 +76,13 @@ const SpireSearch = (() => {
     const from = s.next || p.start;
     const wraps = p.next < from;
     let lower = from;
-    for (const r of p.results) {
+    for (const r of reused ? [] : p.results) {
       if (!valid(r.seed) || (wraps && lower >= from ? r.seed < lower && r.seed >= p.next :
           r.seed < lower || r.seed >= p.next)) throw new Error('命中顺序与断点不一致，已停止。');
       lower = advance(r.seed, 1);
     }
     s.start ||= p.start;
+    if (reused) s.cached = p.cached;
     s.next = p.next;
     s.scanned += p.scanned - piece.scanned;
     s.found += p.found - piece.found;
@@ -140,7 +149,7 @@ const SpireSearch = (() => {
     const finish = reason => {
       s.reason = reason;
       s.waiting = '';
-      s.tier = s.scanned && !s.found && (reason === 'estimate' || reason === 'timeout') ? 'gpu_reserved' : 'cpu';
+      s.tier = s.scanned && s.found === s.cached && (reason === 'estimate' || reason === 'timeout') ? 'gpu_reserved' : 'cpu';
       refresh();
     };
     let retries = 0;

@@ -138,17 +138,18 @@ function eventMax(act) {
   const lens = regions(act).map(m => cat.data.maps[m].events?.length || 0);
   return Math.max(1, Math.max(0, ...lens) - 1);
 }
-function eventStatus(id, act, count, rules) {
+function eventStatus(id, act, count, rules, ancient) {
   const rule = rules?.[id];
   if (!rule) return { blocked:false, tag:'', note:'' };
-  const tag = [rule.acts?.length && '仅第 ' + rule.acts.join('、') + ' 幕', rule.solo && '仅单人'].filter(Boolean).join(' · ');
-  const blocked = !!(rule.acts?.length && !rule.acts.includes(act) || rule.solo && count > 1);
+  const tag = [rule.acts?.length && '仅第 ' + rule.acts.join('、') + ' 幕', rule.solo && '仅单人',
+    rule.blocked_by && '先古为' + name(rule.blocked_by) + '时跳过'].filter(Boolean).join(' · ');
+  const blocked = !!(rule.acts?.length && !rule.acts.includes(act) || rule.solo && count > 1 || ancient && rule.blocked_by === ancient);
   return { blocked, tag, note:rule.note || '' };
 }
-function eventRows(items, act, count, rules) {
+function eventRows(items, act, count, rules, ancient) {
   let rank = 0;
   return items.map((id, i) => {
-    const status = eventStatus(id, act, count, rules);
+    const status = eventStatus(id, act, count, rules, ancient);
     return { id, ...status, raw:i+1, rank:status.blocked ? 0 : ++rank };
   });
 }
@@ -156,36 +157,36 @@ function runRules(run) {
   return run.version === cat?.version ? cat?.data?.event_rules : null;
 }
 function runEvents(run, i) {
-  return eventRows(run.acts[i].events, i+1, run.players.length, runRules(run));
+  return eventRows(run.acts[i].events, i+1, run.players.length, runRules(run), run.acts[i].ancient);
 }
-function candidateRegions(r) {
-  const maps = regions(r.act);
-  if (r.act !== 1) return maps;
-  // Only a map in the same positive conjunction can narrow the picker.
-  let required = false, map;
+function candidateScope(r) {
+  // A restriction under Any or Not must not narrow other pickers.
+  let required = false, map, ancient;
   function visit(n) {
     if (!n) return;
     if (n === r) required = true;
-    if (n.kind === 'map') map = n.value;
+    if (n.kind === 'map' && r.act === 1) map = n.value;
+    if (n.kind === 'ancient' && n.act === r.act) ancient = n.value;
     if (n.kind === 'all') n.children.forEach(visit);
   }
   visit(S.tree);
-  return required && maps.includes(map) ? [map] : maps;
+  return required ? {map, ancient} : {};
 }
 function candidatePools(r, party) {
   if (!cat.data.event_rules) return [];
-  return candidateRegions(r).map(m => {
+  const {map,ancient}=candidateScope(r);
+  return regions(r.act).filter(m=>!map || m===map).map(m => {
     const raw = cat.data.maps[m].events;
-    const items = raw.filter(id => !eventStatus(id, r.act, party.players.length, cat.data.event_rules).blocked);
+    const items = raw.filter(id => !eventStatus(id, r.act, party.players.length, cat.data.event_rules, ancient).blocked);
     return {items, max:Math.min(raw.length - 1, items.length)};
   });
 }
 function candidateMax(r, party) {
   return Math.max(1, ...candidatePools(r,party).map(a=>a.max), cat.data.event_rules ? 0 : eventMax(r.act));
 }
-function eventHint(n, count, rules) {
+function eventHint(n, count, rules, ancient) {
   if (!rules || !['event','eventstatic'].includes(n.kind)) return '';
-  const status = eventStatus(n.value,n.act,count,rules);
+  const status = eventStatus(n.value,n.act,count,rules,ancient);
   if (status.blocked) return status.tag + '，本局会跳过';
   return [status.tag, status.note].filter(Boolean).join(' · ');
 }
@@ -334,8 +335,8 @@ function issues(root) {
     if (n.from < 1 || n.to > max || n.from > n.to) add(n, `位置范围应在 1–${max} 之间。`);
     const list = choices(n, bound);
     if (n.kind === 'eventstatic' && !list.includes(n.value)) {
-      const status = eventStatus(n.value,n.act,seats,cat.data.event_rules);
-      add(n, status.blocked ? name(n.value) + ' ' + status.tag + '，请更改目标或队伍。' : '该事件不在指定区域或位置内，请检查地图、幕数和起始位置。');
+      const status = eventStatus(n.value,n.act,seats,cat.data.event_rules,candidateScope(n).ancient);
+      add(n, status.blocked ? name(n.value) + ' ' + status.tag + '，请调整筛选条件。' : '该事件不在指定区域或位置内，请检查地图、幕数和起始位置。');
       return;
     }
     if (n.kind === 'shopcard' && cat.data.merchant && n.on_sale && n.from >= 6)
@@ -355,24 +356,24 @@ function serialize(n) {
   if (n.kind === 'shopcard' && n.on_sale) result.on_sale = true;
   return result;
 }
-function rangeText(r) {
+function rangeText(r, party = S.party) {
   const k = KINDS[r.kind];
-  if (k.max(r, S.party) <= 1) return '';
+  if (k.max(r, party) <= 1) return '';
   const span = r.from === r.to ? `第 ${r.from}` : `第 ${r.from}–${r.to}`;
   return span + ' ' + (k.unit || '位');
 }
-function whoText(r, bound) {
+function whoText(r, bound, party = S.party) {
   if (!KINDS[r.kind].personal) return '';
   if (bound) return '该玩家';
-  return r.who === 0 ? '任一玩家' : r.who === -1 ? '每位玩家' : seatName(r.who - 1);
+  return r.who === 0 ? '任一玩家' : r.who === -1 ? '每位玩家' : seatName(r.who - 1, party);
 }
-function describe(n, bound = false) {
+function describe(n, bound = false, party = S.party) {
   if (GROUPS[n.kind]) {
     if (n.kind === 'players') return `至少 ${n.min} 人各自同时满足以下 ${n.children.length} 项`;
     if (n.kind === 'not') return '以下条件不成立';
     return `${GROUPS[n.kind].label}以下 ${n.children.length} 项`;
   }
-  const who = whoText(n, bound), v = name(n.value), act = `第 ${n.act} 幕`, range = rangeText(n);
+  const who = whoText(n, bound, party), v = name(n.value), act = `第 ${n.act} 幕`, range = rangeText(n,party);
   if (KINDS[n.kind].market) {
     const cost = n.max_price ? '，不超过 ' + n.max_price + ' 金币' : '';
     return who + '的' + KINDS[n.kind].label + range + '有' + (n.on_sale ? '打折的' : '') + '「' + v + '」' + cost;
@@ -560,7 +561,7 @@ async function copy(text, label = '已复制') {
   try { await navigator.clipboard.writeText(text); }
   catch {
     const ta = h('textarea', { class: 'offscreen', readonly: true }); ta.value = text;
-    document.body.append(ta); ta.select();
+    (document.querySelector('dialog[open]') || document.body).append(ta); ta.select();
     let ok = false;
     try { ok = document.execCommand('copy'); } catch {}
     ta.remove();
@@ -719,7 +720,7 @@ function renderLeaf(n, parent, bound) {
         onchange: e => { n.on_sale = e.target.checked; changed(); } }), '只看打折卡') : null) : null,
     h('p', { class: 'desc', text: describe(n, bound) }),
     !err && ['event','eventstatic'].includes(n.kind) ? h('p', { class: 'event-hint', text:
-      [eventHint(n, seats, cat.data.event_rules), n.kind === 'eventstatic' ? '已按幕数和人数筛选。进房时仍会检查队伍状态。' : '按原始顺序计数，包含可能被跳过的事件。'].filter(Boolean).join(' · ') }) : null,
+      [eventHint(n, seats, cat.data.event_rules,candidateScope(n).ancient), n.kind === 'eventstatic' ? '按区域、幕数、人数和先古筛选。进房时仍会检查队伍状态。' : '按原始顺序计数，包含可能被跳过的事件。'].filter(Boolean).join(' · ') }) : null,
     err ? h('p', { class: 'err', text: err }) : null);
 }
 function openPicker(n, bound) {
@@ -742,7 +743,7 @@ function openPicker(n, bound) {
     if (!parts.length && q && n.kind === 'eventstatic') {
       const other = uniq(regions(n.act).flatMap(m => cat.data.maps[m].events)).find(id => name(id).toLowerCase().includes(q) || id.toLowerCase().includes(q));
       if (other) {
-        const info = eventStatus(other,n.act,S.party.players.length,cat.data.event_rules);
+        const info = eventStatus(other,n.act,S.party.players.length,cat.data.event_rules,candidateScope(n).ancient);
         reason = name(other) + (info.blocked ? ' ' + info.tag + '。' : ' 不在所选地图或位置内。');
       }
     }
@@ -823,7 +824,8 @@ function readSettings() {
   if (cat.service?.auto_ms) {
     const {slice_cpu_ms, slice_wall_ms} = cat.service;
     $('#serviceLimits').textContent = `每段最多扫描 ${wan(st.budget)} 颗，计算预算为 ${slice_cpu_ms/1000} 个 CPU 秒，最长约 ${slice_wall_ms/1000} 秒。` +
-      (st.auto ? '按实测速率粗估下一颗的等待时间，预计超过 10 分钟时暂停并保留断点。' : '只搜一段，结束后可从断点继续。');
+      (st.auto ? '按实测速率粗估下一颗的等待时间，预计超过 10 分钟时暂停并保留断点。' : '只搜一段，结束后可从断点继续。') +
+      (cat.seed_cache ? '相同查询可共享命中的种子。指定起点或继续搜索将直接扫描，结果仍可加入共享池。' : '');
   }
   saveDraft();
 }
@@ -831,21 +833,23 @@ function blocking() {
   if (problems.size) return [...problems.values()][0];
   return '';
 }
-async function startSearch(resume) {
+async function startSearch(resume, fresh = false) {
   if (controller || S.switching || S.inspecting) return;
   if (resume && !sameQuery(S.run)) return toast('条件或队伍已改变，请重新开始筛选。', true);
   readSettings();
   const bad = blocking();
   if (bad) { toast(bad, true); return; }
   let start = '';
-  try { start = resume ? S.run.next : normalizeSeed(S.settings.start, true); }
+  try { start = resume ? S.run.next : fresh ? '' : normalizeSeed(S.settings.start, true); }
   catch (e) { toast(e.message, true); return; }
   const query = { party: partyBody(), filter: serialize(S.tree), start, limit: S.settings.limit, budget: S.settings.budget, workers: S.settings.workers };
   if (cat.service && cat.compact_search) query.compact = true;
+  if (fresh && cat.seed_cache) query.fresh = true;
   const prev = resume ? S.run : null;
   S.run = {
     query, version: S.version, tree: clone(S.tree), party: clone(S.party),
-    results: prev ? prev.results : [], base: prev ? { scanned: prev.scanned, found: prev.found, ms: prev.ms } : { scanned: 0, found: 0, ms: 0 },
+    results: prev ? prev.results : [], base: prev ? { scanned: prev.scanned, found: prev.found, cached:prev.cached, ms: prev.ms } : { scanned: 0, found: 0, cached:0, ms: 0 },
+    cached: prev?.cached || 0,
     origin: prev ? prev.origin : '', start, next: start, scanned: prev ? prev.scanned : 0, found: prev ? prev.found : 0, ms: prev ? prev.ms : 0,
     session: SpireSearch.create(query, cat.service, S.settings.auto),
     status: 'running', message: '', rounds: prev ? prev.rounds + 1 : 1
@@ -860,6 +864,7 @@ async function startSearch(resume) {
     run.next = ses.next;
     run.scanned = run.base.scanned + ses.scanned;
     run.found = run.base.found + ses.found;
+    run.cached = run.base.cached + ses.cached;
     run.ms = run.base.ms + ses.elapsed;
     if (rows.length) {
       const list = $('#results');
@@ -870,7 +875,7 @@ async function startSearch(resume) {
   };
   const timer = ses.autoMs && setTimeout(() => {
     ses.reason = 'timeout';
-    if (ses.scanned && !ses.found) ses.tier = 'gpu_reserved';
+    if (ses.scanned && ses.found === ses.cached) ses.tier = 'gpu_reserved';
     active.abort();
   }, ses.autoMs);
   const ticker = setInterval(() => { SpireSearch.tick(ses); refresh(); }, 1000);
@@ -948,11 +953,13 @@ function progressPanel(run) {
       h('div', {}, h('strong', { id: 'pStatus' }), h('small', { id: 'pMsg' })),
       h('div', { class: 'row' },
         h('button', { id: 'pStop', class: 'danger', text: '停止', onclick: stopSearch }),
+        h('button', { id: 'pFresh', class: 'text', text:'换一批新扫', title:'从随机起点重新扫描，跳过种子池', onclick:()=>startSearch(false,true) }),
         h('button', { id: 'pCopy', class: 'text', text: '复制全部种子', onclick: () => copy(run.results.map(r => r.seed).join('\n'), `已复制 ${run.results.length} 个种子`) }))),
     h('div', { class: 'bar' }, h('i', { id: 'pBar' })),
     h('dl', { class: 'stats' },
       stat('已扫描', 'pScanned'), stat('命中', 'pFound'), stat('速度', 'pSpeed'), stat('用时', 'pTime'), stat('起点', 'pStart'), stat('断点', 'pNext')),
     h('p', { id: 'pEstimate', hidden:true }),
+    h('p', { id: 'pCache', class:'hint', hidden:true }),
     h('p', { id: 'tierNotice', role:'status', hidden:true }));
 }
 const stat = (t, id) => h('div', {}, h('dt', { text: t }), h('dd', { id }));
@@ -987,6 +994,10 @@ function updateProgress() {
   $('#pStart').textContent = run.origin || run.start || '—';
   $('#pNext').textContent = run.next || '—';
   $('#pStop').hidden = run.status !== 'running';
+  $('#pFresh').hidden = !cat.seed_cache || run.status === 'running' || !run.results.length;
+  const cacheNote=$('#pCache');
+  cacheNote.hidden = !run.cached;
+  cacheNote.textContent = run.cached ? `种子池复用 ${run.cached} 个，本次扫描新找到 ${run.found-run.cached} 个。复用结果已按当前条件复核，不计入扫描量。` : '';
   $('#pCopy').hidden = !run.results.length;
 }
 function updateActions() {
@@ -1016,16 +1027,16 @@ function resultCard(r, ctx) {
   const match = highlights(ctx.tree, r);
   const acts = r.acts || [];
   const ev = r.compact ? { ok: true } : evaluateSafe(ctx.tree, r);
-  let event = false;
-  walk(ctx.tree, n => { if (['event','eventstatic'].includes(n.kind)) event = true; });
+  const hint = routeSummary(r,ctx);
   return h('article', { class: 'result' },
     h('div', { class: 'rhead' },
       h('button', { class: 'seed', title: '复制种子', text: r.seed, onclick: () => copy(r.seed, `已复制 ${r.seed}`) }),
       h('span', { class: 'tag' + (ev?.ok === false ? ' warn' : ''), text: ev ? (ev.ok ? '条件全部命中' : '本地解释未命中') : '' }),
       h('div', { class: 'row' },
-        saveButton(r, ctx.party),
+        saveButton(r, ctx.party, ctx.tree),
+        h('button', { class: 'go-route', text: '怎么走', onclick: () => openDetail(r, ctx, 'route') }),
         h('button', { class: 'text', text: '详情', onclick: () => openDetail(r, ctx) }))),
-    event ? h('p', {class:'event-hint', text:'事件按队列筛选，实际触发需满足进房前提。可在详情查看。'}) : null,
+    hint ? h('p', {class:'event-hint route-summary', text:hint}) : null,
     h('div', { class: 'acts' }, acts.map((a, i) => h('div', {},
       h('small', { class: match('map', a.map, i) ? 'hit' : '', text: `第 ${i + 1} 幕 · ${name(a.map)}` }),
       h('span', {}, mark(a.bosses.map(name).join(' / '), a.bosses.some(b => match('boss', b, i)))),
@@ -1050,10 +1061,10 @@ function openingList(p, i, match, full, version) {
 const mark = (text, hit) => h('span', { class: hit ? 'hit' : '', text });
 function evaluateSafe(tree, r) { if (!tree) return null; try { return evaluate(tree, r); } catch { return null; } }
 function savedKey(seed, party) { return seed + '|' + JSON.stringify(partyBody(party)); }
-function saveButton(r, party) {
+function saveButton(r, party, tree) {
   const btn = h('button', { class: 'icon star', 'aria-label': '收藏' });
   const sync = () => { const on = !!savedList().find(x => x.key === savedKey(r.seed, party)); btn.classList.toggle('on', on); btn.textContent = on ? '★' : '☆'; btn.title = on ? '取消收藏' : '收藏'; };
-  btn.addEventListener('click', () => { toggleSaved(r, party); sync(); });
+  btn.addEventListener('click', () => { toggleSaved(r, party, tree); sync(); });
   sync();
   return btn;
 }
@@ -1061,9 +1072,9 @@ function saveButton(r, party) {
 /* ───────── 详情 ───────── */
 let lastTab = 'overview';
 const expanded = new WeakMap();
-async function openDetail(r, ctx) {
+async function openDetail(r, ctx, initialTab) {
   const title = `种子 ${r.seed}`;
-  if (!r.compact || expanded.has(r)) return modal(title, detailView(expanded.get(r) || r, ctx), true);
+  if (!r.compact || expanded.has(r)) return modal(title, detailView(expanded.get(r) || r, ctx, initialTab), true);
   const pending = h('div', { class: 'empty', text: '正在读取完整奖励和路线…' });
   const dialog = modal(title, pending, true);
   const request = new AbortController();
@@ -1078,13 +1089,13 @@ async function openDetail(r, ctx) {
         full.players?.length !== party.players.length || full.players.some((p, i) => p.hero !== party.players[i])) {
       throw new Error('详情与原种子、队伍或版本不一致，请重新分析。');
     }
-    const content = detailView(full, ctx);
+    const content = detailView(full, ctx, initialTab);
     expanded.set(r, full);
     modal(title, content, true);
   } catch (e) {
     if (e.name !== 'AbortError' && dialog.open && pending.isConnected) {
       pending.replaceChildren(h('p', { text: e.message || '读取详情失败。' }),
-        h('button', { text: '重试', onclick: () => openDetail(r, ctx) }));
+        h('button', { text: '重试', onclick: () => openDetail(r, ctx, initialTab) }));
     }
   } finally {
     dialog.removeEventListener('close', cancel);
@@ -1107,20 +1118,44 @@ function shareText(r, party) {
   lines.push(unlockLabel(party) + '。其余内容按全解锁、全地图已发现计算，事件可能跳过。');
   return lines.join('\n');
 }
-function detailView(r, ctx) {
+const routes = typeof module !== 'undefined' && module.exports ? require('./route.js') : SpireRoute;
+function describeFilter(n,bound,party) {
+  if (!n.children) return describe(n,bound,party);
+  const label = n.kind==='players' ? '至少 ' + n.min + ' 人各自满足' : GROUPS[n.kind].label;
+  return label + '（' + n.children.map(c=>describeFilter(c,bound || n.kind==='players',party)).join('、') + '）';
+}
+function routeSummary(r,ctx) {
+  return routes.summary(r,ctx.tree,ctx.party,{name,eventHint,runRules});
+}
+function routePlan(r,ctx) {
+  return routes.plan(r,ctx.party,ctx.tree,{name,openingName,runRules,runEvents,versionText,unlockLabel,
+    tier:TIER,describeFilter,evaluateSafe,seatMatch});
+}
+function routeTab(plan) {
+  return h('div',{class:'route'},
+    h('div',{class:'route-intro'},
+      h('div',{},h('h3',{text:'怎么走 · 防歪约束'}),h('p',{class:'hint',text:plan.note})),
+      h('button',{class:'primary copy-route',text:'复制路线（带约束）',onclick:()=>copy(routes.text(plan),'已复制路线和约束')})),
+    h('ol',{class:'itinerary'},plan.groups.map(group=>h('li',{},
+      h('h4',{text:group.label}),
+      h('dl',{},group.items.map(x=>h('div',{},
+        h('dt',{text:x.tag}),h('dd',{},x.body,x.note ? h('small',{text:x.note}) : null))))))));
+}
+function detailView(r, ctx, initialTab) {
   const party = ctx.party, tree = ctx.tree;
   const ver = party.version || S.version;
   const foreign = ver !== S.version;
   const match = highlights(tree, r);
   const tabs = [
     ['overview', '概览', () => overviewTab(r, match)],
+    ...(foreign ? [] : [['route', '怎么走', () => routeTab(routePlan(r,ctx))]]),
     ...(r.players.every(p => p.merchant) ? [['merchant', '首店库存', () => merchantView(r, match)]] : []),
     ...r.players.map((p, i) => [`p${i}`, `P${i + 1} ${name(p.hero)}`, () => playerTab(r, i, match)]),
     ['map', '地图与战斗', () => mapTab(r, match)],
     ['why', '命中解释', () => whyTab(r, tree)]
   ];
   const panel = h('div', { class: 'tabpanel' });
-  const current = tabs.find(t => t[0] === lastTab) || tabs[0];
+  const current = tabs.find(t => t[0] === (initialTab || lastTab)) || tabs[0];
   const bar = h('div', { class: 'tabs', role: 'tablist' }, tabs.map(([key, label, fn]) => h('button', {
     role: 'tab', class: key === current[0] ? 'on' : '', 'aria-selected': String(key === current[0]), dataset: { key }, text: label,
     onclick: e => { lastTab = key; $$('button', bar).forEach(b => { b.classList.toggle('on', b === e.currentTarget); b.setAttribute('aria-selected', String(b === e.currentTarget)); }); panel.replaceChildren(fn()); }
@@ -1132,7 +1167,7 @@ function detailView(r, ctx) {
         h('small', { text: `${party.players.map(name).join(' · ')} · 进阶 ${party.ascension} · ${unlockLabel(party)}` }),
         h('small', { class: 'vertag' + (versionInfo(ver).branch === 'public' ? '' : ' beta'), text: versionText(ver) })),
       h('div', { class: 'row' },
-        saveButton(r, party),
+        saveButton(r, party, tree),
         h('button', { text: '复制种子', onclick: () => copy(r.seed) }),
         h('button', { text: '复制分享文本', onclick: () => copy(shareText(r, party), '已复制分享文本') }),
         h('button', { class: 'text', text: '复制 JSON', onclick: () => { const v = versionInfo(ver); copy(JSON.stringify({ version: v.version, branch: v.branch || '', build: v.build || '', party: partyBody(party), filter: tree ? serialize(tree) : null, result: r }, null, 2), '已复制 JSON'); } }))),
@@ -1222,7 +1257,7 @@ function eventQueue(r, i, match) {
   const selected = rows.filter(x=>x.rank).length;
   return h('details', {class:'event-queue'},
     h('summary', {text:`事件候选 ${selected} 个 · 原始 ${items.length} 个`}),
-    h('p', {class:'hint',text:'候选只排除了幕数和人数不符的事件。队伍状态、当前楼层等仍可能使事件跳过，顺序不对应问号房编号。'}),
+    h('p', {class:'hint',text:'候选按区域、幕数、人数和本局先古筛选。队伍状态、当前楼层等仍可能使事件跳过，顺序不对应问号房编号。'}),
     h('ol',{},rows.map(x=>{
       const hit = match('event',x.id,i,x.raw) || (x.rank && match('eventstatic',x.id,i,x.rank));
       const note = [x.tag,x.note].filter(Boolean).join(' · ');
@@ -1246,7 +1281,7 @@ function whyTab(r, tree) {
     const seats = !bound && e.seats?.length ? ` · ${e.seats.map(seat).join('、')}` : '';
     let pos = e.pos && KINDS[n.kind]?.max(n, { players: r.players }) > 1 ? ` · 位于第 ${e.pos} ${KINDS[n.kind].unit || '位'}` : '';
     if (e.pos && n.kind === 'eventstatic') pos += ' · 原始第 ' + (r.acts[n.act-1].events.indexOf(n.value)+1) + ' 位';
-    const note = eventHint(n,r.players.length,runRules(r));
+    const note = eventHint(n,r.players.length,runRules(r),r.acts[n.act-1]?.ancient);
     if (note) pos += ' · ' + note;
     return h('li', { class: e.ok ? 'ok' : 'no' },
       h('span', { class: 'mark', text: e.ok ? '✓' : '✗' }),
@@ -1364,14 +1399,14 @@ const savedList = () => store.get('saved', []).map(x => {
   if (x.party && !x.party.version) { const party = { ...x.party, version: x.version || LEGACY_VERSION }; return { ...x, party, version: party.version, key: savedKey(x.seed, party) }; }
   return { ...x, version: x.version || x.party?.version };
 });
-function toggleSaved(r, party) {
+function toggleSaved(r, party, tree) {
   const all = savedList(), key = savedKey(r.seed, party);
   const k = all.findIndex(x => x.key === key);
   if (k >= 0) { all.splice(k, 1); toast('已取消收藏'); }
   else {
     if (all.length >= 300) { toast('收藏夹最多 300 条，请先清理。', true); return; }
     const body = partyBody(party);
-    all.unshift({ key, seed: r.seed, party: body, result: r, note: '', time: Date.now(), version: body.version, build: versionInfo(body.version).build || '' });
+    all.unshift({ key, seed: r.seed, party: body, result: r, filter:tree ? serialize(tree) : null, note: '', time: Date.now(), version: body.version, build: versionInfo(body.version).build || '' });
     toast('已加入收藏夹');
   }
   store.set('saved', all); updateSavedCount();
@@ -1400,7 +1435,7 @@ function renderLibrary() {
         h('span', { class: 'tag', text: `${party.players.map(name).join(' · ')} · 进阶 ${party.ascension} · ${unlockLabel(party)}` }),
         h('span', { class: 'vertag' + (versionInfo(item.version).branch === 'public' ? '' : ' beta'), title: '收藏时使用的规则版本', text: versionText(item.version) }),
         h('div', { class: 'row' },
-          item.result ? h('button', { class: 'text', text: '详情', onclick: () => openDetail(item.result, { party, tree: same ? S.tree : null }) }) : null,
+          item.result ? h('button', { class: 'text', text: '详情', onclick: () => openDetail(item.result, { party, tree: same ? (item.filter ?? S.tree) : null }) }) : null,
           h('button', { class: 'text', text: same ? '重新分析' : `切换到 ${item.version} 并分析`, onclick: async () => {
             if (!same && !await switchVersion(item.version, { quiet: true })) return;
             const p = sanitizeParty(party);
@@ -1566,9 +1601,10 @@ function notes() {
   const shop = '第三栏遗物按实际访问次数预测，包含问号房开出的商店。' + (cat.data.merchant ?
     '首店库存按进店前连续 0–3 场普通战计算，不计额外折扣和补货。' : '此版本未提供首店其他商品和价格。');
   const events = cat.data.event_rules ?
-    '事件候选按幕数和人数跳过禁项。原始队列保留全部位置。进房时的金币、生命等仍会改变顺序。' :
+    '事件候选按区域、幕数、人数和先古筛选。原始队列保留全部位置。进房时的金币、生命等仍会改变顺序。' :
     '仅展示原始抽取顺序，不保证对应第几个问号房间。';
-  return [['规则版本', `${versionText(S.version)}。不同版本的结果不能互相套用。`], ['开局与奖励', details], ['商店', shop], ['事件队列',events], ...NOTES];
+  const pool = cat.seed_cache ? [['种子池','留空起点可复用相同条件下的命中。选择「换一批新扫」会从随机起点直接扫描。搜索命中的种子号可供相同查询复用，单种分析不加入种子池。']] : [];
+  return [['规则版本', `${versionText(S.version)}。不同版本的结果不能互相套用。`], ['开局与奖励', details], ['商店', shop], ['事件队列',events], ...pool, ...NOTES];
 }
 async function fetchCatalog(version) {
   const res = await fetch(version ? `/api/catalog?version=${encodeURIComponent(version)}` : '/api/catalog');
@@ -1885,7 +1921,7 @@ async function boot() {
   setPage(PAGES[hash] ? hash : 'search');
 }
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { leaf, group, evaluate, highlights, serialize, normalizeSeed, parseInstall, eventRows, applyCatalog };
+  module.exports = { leaf, group, evaluate, highlights, serialize, normalizeSeed, parseInstall, eventRows, applyCatalog, routePlan, routeSummary };
 } else {
   boot();
 }

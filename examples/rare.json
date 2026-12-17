@@ -1,0 +1,82 @@
+{
+  "party": {
+    "version": "0.115.0",
+    "players": [
+      "Ironclad",
+      "Silent",
+      "Defect",
+      "Regent"
+    ]
+  },
+  "filter": {
+    "kind": "all",
+    "children": [
+      {
+        "kind": "opening",
+        "who": 1,
+        "value": "precise_scissors"
+      },
+      {
+        "kind": "opening",
+        "who": 2,
+        "value": "leafy_poultice"
+      },
+      {
+        "kind": "opening",
+        "who": 3,
+        "value": "large_capsule"
+      },
+      {
+        "kind": "opening",
+        "who": 4,
+        "value": "hefty_tablet"
+      },
+      {
+        "kind": "shoprelic",
+        "who": 1,
+        "value": "HornCleat",
+        "to": 3
+      },
+      {
+        "kind": "shoprelic",
+        "who": 2,
+        "value": "GnarledHammer",
+        "to": 3
+      },
+      {
+        "kind": "shoprelic",
+        "who": 3,
+        "value": "PotionBelt",
+        "to": 3
+      },
+      {
+        "kind": "shoprelic",
+        "who": 4,
+        "value": "VitruvianMinion",
+        "to": 3
+      },
+      {
+        "kind": "map",
+        "value": "Overgrowth"
+      },
+      {
+        "kind": "event",
+        "value": "Wellspring",
+        "to": 3
+      },
+      {
+        "kind": "chest",
+        "act": 2,
+        "value": "CaptainsWheel"
+      },
+      {
+        "kind": "chest",
+        "act": 3,
+        "value": "ParryingShield"
+      }
+    ]
+  },
+  "start": "000000000000",
+  "budget": 10000000,
+  "limit": 1
+}

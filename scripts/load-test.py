@@ -393,13 +393,15 @@ def usage(pid):
         return {}
 
 
-def bench(exe, rooms, budget, modes, workers, nginx, compact, gzip, version, wall):
+def bench(exe, rooms, budget, modes, workers, nginx, compact, gzip, version, wall, cache_mb):
     cmd = [exe, "serve", "--port", "0", "--simulate-eight", "--capacity", str(max(96, rooms)),
            "--max-budget", str(max(100000, budget))]
     if workers:
         cmd += ["--threads", str(workers)]
     if wall:
         cmd += ["--slice-wall-ms", str(wall)]
+    if cache_mb is not None:
+        cmd += ["--cache-mb", str(cache_mb)]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
     try:
         hello = proc.stdout.readline().decode("utf8", "replace")
@@ -497,6 +499,8 @@ def main():
     parser.add_argument("--rooms", type=int, default=80)
     parser.add_argument("--budget", type=int, default=10000)
     parser.add_argument("--threads", type=int, default=0)
+    parser.add_argument("--cache-mb", type=int, choices=range(129), metavar="0..128",
+                        help="Use 0 for a pure CPU comparison. Omit when testing a pre-1.2 binary.")
     parser.add_argument("--version", choices=["0.113.1","0.115.0"], default="0.113.1")
     parser.add_argument("--slice-wall-ms", type=int, help="Override the service slice to exercise resumption")
     parser.add_argument("--nginx", type=Path, help="Optional local Linux Nginx binary for HTTPS and gzip tests")
@@ -521,7 +525,7 @@ def main():
     batches = modes * args.repeat
     for group in ([batches] if args.reuse else [[mode] for mode in batches]):
         bench(str(args.program.resolve()), args.rooms, args.budget, group, args.threads, args.nginx,
-              args.compact, args.gzip, args.version, args.slice_wall_ms)
+              args.compact, args.gzip, args.version, args.slice_wall_ms, args.cache_mb)
 
 
 if __name__ == "__main__":

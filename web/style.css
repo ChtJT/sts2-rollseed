@@ -100,6 +100,8 @@ nav button.on { background: linear-gradient(180deg, rgba(231, 192, 122, .2), rgb
 nav b { font-weight: 600; font-size: 11px; background: var(--gold); color: #1a1408; border-radius: 99px; padding: 0 .45em; margin-left: .2em; }
 nav b:empty { display: none; }
 .right { margin-left: auto; display: flex; gap: .7rem; align-items: center; }
+.github { display: inline-flex; gap: .45rem; align-items: center; justify-content: center; color: #fff; text-decoration: none; font: 600 13px var(--mono); min-width: 34px; height: 36px; border-radius: 8px; }
+.github:hover span { text-decoration: underline; text-underline-offset: 4px; }
 /* 规则版本按钮（顶部“原版”旁） */
 .ver { display: inline-flex; align-items: center; gap: .45rem; padding: .32em .5em .32em .8em; border-radius: 99px; border-color: var(--line2); background: rgba(231, 192, 122, .07); }
 .ver small { color: var(--muted); font-size: 12px; }
@@ -301,6 +303,9 @@ summary span { color: var(--dim); font-size: 12px; margin-left: auto; }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
 .rhead { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; }
 .rhead .row { margin-left: auto; gap: .2rem; }
+.rhead .go-route { padding: .28em .8em; margin-left: .3rem; color: var(--gold2); background: rgba(231,192,122,.08); }
+.rhead .go-route:hover { background: rgba(231,192,122,.16); }
+.result .route-summary { color: var(--gold2); padding-left: .65rem; border-left: 2px solid var(--line2); }
 .seed { font: 600 17px var(--mono); letter-spacing: .12em; color: var(--moon); background: none; border: 0; padding: .1em .2em; border-radius: 6px; }
 button.seed:hover { background: rgba(231, 192, 122, .1); color: #fff; }
 .seed.big { font-size: 26px; text-shadow: 0 0 22px rgba(244, 217, 166, .35); padding: 0; }
@@ -378,6 +383,22 @@ dialog > .heading h2 { font-size: 16px; }
 .tabs::-webkit-scrollbar { display: none; }
 .tabs button { border: 0; border-radius: 9px 9px 0 0; background: none; color: var(--muted); padding: .5em .95em; border-bottom: 2px solid transparent; }
 .tabs button.on { color: var(--gold2); border-bottom-color: var(--gold); background: rgba(231, 192, 122, .06); }
+.route { overflow-wrap: anywhere; }
+.route-intro { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .8rem; }
+.route-intro > div { flex: 1 1 20rem; }
+.route-intro h3 { font-size: 16px; margin: 0; }
+.route-intro .hint { margin: .2rem 0 0; }
+.itinerary { list-style: none; padding: 0; margin: 1rem 0 0 .5rem; }
+.itinerary > li { position: relative; padding: 0 0 1rem 1.35rem; border-left: 1px solid var(--line2); }
+.itinerary > li:last-child { border-color: transparent; padding-bottom: 0; }
+.itinerary > li::before { content: ''; position: absolute; left: -.33rem; top: .44rem; width: .6rem; height: .6rem; border-radius: 50%; background: var(--gold); box-shadow: 0 0 0 4px var(--panel2); }
+.itinerary h4 { color: var(--gold2); font-size: 14px; margin: 0 0 .45rem; }
+.itinerary dl { padding: .2rem .85rem; background: rgba(255,255,255,.025); border: 1px solid var(--line); border-radius: 12px; margin: 0; }
+.itinerary dl > div { display: grid; grid-template-columns: 4.25em minmax(0,1fr); gap: .4rem; padding: .45rem 0; }
+.itinerary dl > div + div { border-top: 1px solid rgba(255,255,255,.055); }
+.itinerary dt { color: var(--gold); font-weight: 600; font-size: 13px; }
+.itinerary dd { margin: 0; }
+.itinerary small { display: block; color: #b4bdca; font-size: 12.5px; margin-top: .1rem; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: .8rem; }
 .card { background: rgba(255, 255, 255, .025); border: 1px solid var(--line); border-radius: 12px; padding: .8rem .9rem; min-width: 0; }
 .card.span { grid-column: 1 / -1; display: flex; flex-direction: column; gap: .45rem; }
@@ -444,6 +465,7 @@ dialog > .heading h2 { font-size: 16px; }
 
 /* 响应式 */
 @media (max-width: 1080px) {
+  .github span { display: none; }
   #workspace { grid-template-columns: minmax(340px, 400px) minmax(0, 1fr); }
   .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
@@ -467,6 +489,7 @@ dialog > .heading h2 { font-size: 16px; }
   .notes.compact { grid-template-columns: 1fr; }
 }
 @media (max-width: 520px) {
+  .right { gap: .35rem; }
   body { font-size: 14px; }
   .brand small { display: none; }
   .ver small, .ver #verTag { display: none; }
@@ -483,6 +506,10 @@ dialog > .heading h2 { font-size: 16px; }
   #body { padding: 1rem 1rem max(1.4rem, env(safe-area-inset-bottom)); }
   .seed.big { font-size: 22px; }
   .dhead .row button:not(.star) { flex: 1; }
+  .route-intro .copy-route { width: 100%; }
+  .itinerary > li { padding-left: .9rem; }
+  .itinerary dl { padding: .1rem .55rem; }
+  .itinerary dl > div { grid-template-columns: 3.3em minmax(0,1fr); gap: .15rem; }
   .grid { grid-template-columns: 1fr; }
   .rhead .row { margin-left: 0; width: 100%; justify-content: flex-end; }
 }

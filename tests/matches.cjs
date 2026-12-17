@@ -15,11 +15,17 @@ assert(!evaluate(leaf('eventstatic','DollRoom',{from:4,to:4}),observed).ok);
 assert(!evaluate(staticTarget,{...observed,version:'0.113.1'}).ok);
 assert.deepEqual(eventRows(events,1,3,rules).map(x=>x.rank),[1,2,3,0,0,4,5]);
 for (let size = 1; size <= 4; size++) {
-  for (const [key,act,count] of [['Overgrowth',1,23],['Underdocks',1,22],['Hive',2,28],['Glory',3,20]]) {
+  for (const [key,act,count] of [['Overgrowth',1,22],['Underdocks',1,21],['Hive',2,28],['Glory',3,20]]) {
     const rows = eventRows(require('../data/beta.json').events[key],act,size,rules);
     assert.equal(rows.filter(x=>x.rank).length,count - Number(size>1 && act>1));
+    assert.equal(rows.find(x=>x.id==='RelicTrader').blocked,act===1);
+    if (act===3) for (const [ancient,id] of [['Nonupeipe','ThermaeNonupeipe'],['Tanx','ShrineOfTheWarlord']]) {
+      const filtered=eventRows(rows.map(x=>x.id),act,size,rules,ancient);
+      assert.equal(filtered.find(x=>x.id===id).rank,0);
+      assert.equal(filtered.filter(x=>x.rank).length,count-1-Number(size>1));
+    }
     assert.equal(rows.find(x=>x.id==='FakeMerchant').blocked,size>1 || act===1);
-    assert(rows.filter(x=>['WarHistorianRepy','RelicTrader','GraveOfTheForgotten'].includes(x.id)).every(x=>!!x.rank && !!x.note));
+    assert(rows.filter(x=>['WarHistorianRepy','GraveOfTheForgotten'].includes(x.id)).every(x=>!!x.rank && !!x.note));
   }
 }
 

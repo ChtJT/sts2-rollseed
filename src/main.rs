@@ -1,10 +1,12 @@
+mod cache;
 mod compression;
+mod flight;
 mod service;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode, header},
+    extract::{DefaultBodyLimit, FromRequest, Request, State, rejection::JsonRejection},
+    http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -56,6 +58,7 @@ async fn catalog_json(
     Json(json!({"version":version,"branch":release.branch,"build":release.build,
         "versions":catalog::RELEASES,"detected":detected,"workers":max_workers(),"data":version.data(),
         "service":app.as_ref().map(|a| &a.limits),"compact_search":true,
+        "seed_cache":app.as_ref().is_some_and(|a|a.cache.is_some()),
         "server_version":env!("CARGO_PKG_VERSION"),
         "detailed_rewards":version.detailed_rewards(),
         "names":names,"solo":catalog::options(false),"multi":catalog::options(true),"ancients":catalog::ANCIENTS})).into_response()
@@ -68,35 +71,69 @@ async fn inspect(
         Ok(Json(v)) => v,
         Err(e) => return bad(e.body_text()),
     };
-    match query.inspect_for_simulation(app.is_some_and(|s| s.limits.simulate_eight)) {
+    let simulation = app.as_ref().is_some_and(|s| s.limits.simulate_eight);
+    if let Some(cache) = app.as_ref().and_then(|a| a.cache.as_ref()) {
+        let code = match query.normalized_seed(simulation) {
+            Ok(code) => code,
+            Err(e) => return bad(e),
+        };
+        let key = cache::inspect_key(&query.party, &code);
+        let (source, bytes) = if let Some(bytes) = cache.inspect(&key) {
+            ("hit", bytes)
+        } else {
+            let value = match query.inspect_for_simulation(simulation) {
+                Ok(v) => v,
+                Err(e) => return bad(e),
+            };
+            let bytes =
+                axum::body::Bytes::from(serde_json::to_vec(&value).unwrap().into_boxed_slice());
+            cache.keep_inspection(key, bytes.clone());
+            ("miss", bytes)
+        };
+        return (
+            [
+                ("content-type", "application/json"),
+                ("x-spirelens-inspect", source),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
+    match query.inspect_for_simulation(simulation) {
         Ok(v) => Json(v).into_response(),
         Err(e) => bad(e),
     }
 }
 
-async fn search(
-    State(app): State<service::App>,
-    headers: HeaderMap,
-    body: Result<Json<Query>, JsonRejection>,
-) -> Response {
-    let query = match body {
-        Ok(Json(v)) => v,
-        Err(e) => return bad(e.body_text()),
-    };
-    let gzip = app.is_some() && compression::accepts_gzip(&headers);
-    let (tx, rx) = mpsc::channel(2);
-    if let Some(service) = app {
+async fn search(State(app): State<service::App>, req: Request) -> Response {
+    // Reserve capacity before reading or decoding a body. Cached replies,
+    // followers, new scans and continuations all use the same admission gate.
+    let gzip = app.is_some() && compression::accepts_gzip(req.headers());
+    let admission = if let Some(service) = app {
         let Some(permit) = service.reserve() else {
             return error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "同时筛选的房间已满，请稍后再试。",
             );
         };
+        Some((service, permit))
+    } else {
+        None
+    };
+    let query = match Json::<Query>::from_request(req, &()).await {
+        Ok(Json(v)) => v,
+        Err(e) => return bad(e.body_text()),
+    };
+    let (tx, rx) = mpsc::channel(2);
+    let source = if let Some((service, permit)) = admission {
         let scan = match service.prepare(query) {
             Ok(v) => v,
             Err(e) => return bad(e),
         };
-        tokio::spawn(service.run(permit, scan, tx));
+        let Some(mode) = service.start(permit, scan, tx) else {
+            return error(StatusCode::TOO_MANY_REQUESTS, "计算队列已满，请稍后再试。");
+        };
+        mode
     } else {
         let Ok(permit) = SEARCH.try_acquire() else {
             return error(StatusCode::CONFLICT, "已有任务，请稍后再试。");
@@ -112,7 +149,8 @@ async fn search(
                 || tx.is_closed(),
             );
         });
-    }
+        "desktop"
+    };
     let stream = ReceiverStream::new(rx);
     let body = if gzip {
         compression::encode(stream)
@@ -131,6 +169,10 @@ async fn search(
     response
         .headers_mut()
         .insert("x-accel-buffering", header::HeaderValue::from_static("no"));
+    response.headers_mut().insert(
+        "x-spirelens-search",
+        header::HeaderValue::from_static(source),
+    );
     if gzip {
         response.headers_mut().insert(
             header::CONTENT_ENCODING,
@@ -148,16 +190,48 @@ async fn check_site(State(app): State<service::App>, mut req: Request, next: Nex
         return error(StatusCode::FORBIDDEN, "请求站点或请求头不符合服务配置。");
     }
     req.headers_mut().remove(service::PROXY_HEADER);
+    // An inspection has its own bounded capacity even for cache hits. Hold
+    // it through JSON parsing and compression, independently of long scans.
+    let _inspection = if let Some(service) = &app
+        && req.uri().path() == "/api/inspect"
+    {
+        let Some(slot) = service.reserve_inspection() else {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "单种分析请求过多，请稍后重试。",
+            );
+        };
+        Some(slot)
+    } else {
+        None
+    };
     let buffered = app.is_some()
         && req.uri().path() != "/api/search"
         && req.method() != axum::http::Method::HEAD;
     let gzip = buffered && compression::accepts_gzip(req.headers());
-    let mut res = next.run(req).await;
+    // The streaming body is produced after the handler returns. This only
+    // bounds admission, request reads and non-streaming handlers.
+    let mut res = if app.is_some() {
+        match tokio::time::timeout(std::time::Duration::from_secs(15), next.run(req)).await {
+            Ok(v) => v,
+            Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "请求超时，请重试。"),
+        }
+    } else {
+        next.run(req).await
+    };
     if buffered && res.status().is_success() {
         res = compression::buffered(res, gzip).await;
     }
     res.headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    res.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    res.headers_mut().insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
     res.headers_mut().insert(header::CONTENT_SECURITY_POLICY,
         "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'".parse().unwrap());
     res
@@ -208,6 +282,15 @@ fn routes(app: service::App) -> Router {
                 asset(
                     "text/javascript; charset=utf-8",
                     include_str!("../web/search.js"),
+                )
+            }),
+        )
+        .route(
+            "/route.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/route.js"),
                 )
             }),
         )
@@ -288,7 +371,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "spirelens [--port 52784] [--no-browser]\nspirelens detect\nspirelens inspect <file.json>\nspirelens search <file.json>\nspirelens serve [--port 52784] [--origin https://seeds.example.com] [--bind PRIVATE_IPV4 --proxy-secret-file PATH] [--threads N] [--capacity N] [--max-budget N] [--max-results N] [--slice-cpu-ms N] [--slice-wall-ms N] [--default-version VERSION]\nOnly for local load tests: serve --simulate-eight"
+                    "spirelens [--port 52784] [--no-browser]\nspirelens detect\nspirelens inspect <file.json>\nspirelens search <file.json>\nspirelens serve [--port 52784] [--origin https://seeds.example.com] [--bind PRIVATE_IPV4 --proxy-secret-file PATH] [--threads N] [--capacity N] [--max-budget N] [--max-results N] [--slice-cpu-ms N] [--slice-wall-ms N] [--default-version VERSION] [--cache-mb 0-128] [--cache-file PATH]\nOnly for local load tests: serve --simulate-eight"
                 );
                 return Ok(());
             }

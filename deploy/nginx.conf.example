@@ -24,14 +24,13 @@ server {
     proxy_ignore_client_abort off;
     gzip off;
 
-    location = /api/search {
-        limit_req zone=spire_search_rate burst=6 nodelay;
-        limit_req_status 429;
-        limit_conn spire_search_slots 4;
-        limit_conn_status 429;
-        proxy_pass http://127.0.0.1:52784;
-    }
-
+    # Share a client rate across search, inspect, catalog and assets.
+    # Allow a page's parallel startup requests. Keep origin identity headers
+    # at this level so locations cannot accidentally drop proxy credentials.
+    limit_req zone=spire_search_rate burst=12 nodelay;
+    limit_req_status 429;
+    limit_conn spire_search_slots 16;
+    limit_conn_status 429;
     location / {
         proxy_pass http://127.0.0.1:52784;
     }
