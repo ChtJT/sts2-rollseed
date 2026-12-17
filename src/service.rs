@@ -259,6 +259,30 @@ impl Service {
     pub fn reserve_inspection(&self) -> Option<OwnedSemaphorePermit> {
         self.inspect_slots.clone().try_acquire_owned().ok()
     }
+
+    /// A branch search can be as expensive as a scan slice. Keep it off
+    /// the I/O executor and retain its admission slot even on disconnect.
+    pub async fn inspect_route(
+        &self,
+        query: spirelens::search::DetailedInspection,
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> Result<serde_json::Value, String> {
+        let (send, receive) = oneshot::channel();
+        let simulation = self.limits.simulate_eight;
+        self.pool.spawn_fifo(move || {
+            let _slot = slot;
+            if !send.is_closed()
+                && let Ok(value) = catch_unwind(AssertUnwindSafe(|| {
+                    query.inspect_for_simulation(simulation)
+                }))
+            {
+                let _ = send.send(value);
+            }
+        });
+        receive
+            .await
+            .map_err(|_| "路线分析中断，请稍后重试。".to_owned())?
+    }
     pub fn prepare(&self, mut q: Query) -> Result<Scan, String> {
         // A detailed explanation may include evidence for every seat of
         // every predicate. Bound fan-out by serving it only on /api/inspect.

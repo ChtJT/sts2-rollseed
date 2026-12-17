@@ -92,8 +92,11 @@ pub(super) fn list() -> Value {
     );
     let mut inspect = tool(
         "sts2_inspect",
-        "分析单颗种子的开局、战斗、遗物、宝箱、三幕和可用的首店库存。events 是原始队列，核对触发条件请用 sts2_route_guide。",
-        json!({"party":party,"spec":spec,"seed":seed,"details":{"type":"boolean"}}),
+        "分析单颗种子的开局、战斗、遗物、宝箱、三幕和可用的首店库存。0.115.0 传 route 可回放从先古出发的地图路线。events 是原始队列，核对触发条件请用 sts2_route_guide。",
+        json!({"party":party,"spec":spec,"seed":seed,"details":{"type":"boolean"},
+            "route":{"type":"object","additionalProperties":false,"description":"仅 v0.115.0。每幕从列 3 起，列号为 0–6。空对象只请求三张地图和首个可走节点。",
+            "properties":{"path":{"type":"array","maxItems":3,"items":{"type":"string","pattern":"^3[0-6]{0,17}$"}},
+            "golden":{"type":"boolean"},"juzu_from":{"type":["integer","null"],"minimum":1,"maximum":51}}}}),
         &["seed"],
     );
     let mut search = tool(
@@ -108,7 +111,7 @@ pub(super) fn list() -> Value {
     );
     let mut route = tool(
         "sts2_route_guide",
-        "根据实际命中生成中文攻略，列出席位、场次、货架、事件顺序及前置要求。传入原 filter 获得约束。不能由候选队列推断地图岔路。",
+        "根据实际命中生成中文攻略，列出席位、场次、货架、事件顺序及前置要求。传入原 filter 或 spec 获得约束。命中 path 条件时附各幕列号，事件候选队列无法确定具体房间。",
         json!({"party":party,"spec":spec,"seed":seed,"filter":rule}),
         &["seed"],
     );

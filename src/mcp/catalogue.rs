@@ -142,7 +142,7 @@ impl Lookup {
                 json!({"versions":catalog::RELEASES,"version":version,"party":party,"spec_schema":2,"effects":pools,
                 "heroes":heroes,"kinds":kinds(version),"groups":["all","any","not","players"],
                 "detailed_rewards":version.detailed_rewards(),"merchant":data.merchant.is_some(),
-                "event_rules":!data.event_rules.is_empty(),
+                "event_rules":!data.event_rules.is_empty(),"route_maps":version==Version::Beta115,
                 "usage":"按实际版本和席位设置 party。传 kind 和 query 查中文名或 ID。eventstatic 为静态候选，event 为原始队列。"}),
             );
         };

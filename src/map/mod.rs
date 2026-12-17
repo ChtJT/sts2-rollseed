@@ -7,6 +7,7 @@ mod build;
 mod layout;
 mod prune;
 mod route;
+pub(crate) mod selector;
 pub use route::{RouteRequest, Step};
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,21 @@ pub enum Room {
     Boss,
     Ancient,
     Event,
+}
+impl Room {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Ancient => "先古",
+            Self::Monster => "普通战",
+            Self::Elite => "精英",
+            Self::Treasure => "宝箱",
+            Self::Shop => "商店",
+            Self::Boss => "首领",
+            Self::Unknown => "问号",
+            Self::RestSite => "休息处",
+            Self::Event => "事件",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]

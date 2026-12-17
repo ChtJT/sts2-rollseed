@@ -147,7 +147,13 @@ const SpireRoute = (() => {
           '当前仅预览。实际领取会改变奖励和遗物袋顺序，请改为指定领取后再核对。');
       }
     });
-    for (const p of required.filter(p=>!p.act)) opening(10,p.tag,p.body,p.note);
+    for (const p of required.filter(p=>!p.act && !p.route)) opening(10,p.tag,p.body,p.note);
+    for (const p of required.filter(p=>p.route)) {
+      const add=section('同一路线 · '+p.tag);
+      add(0,'列号',p.body,p.note);
+      for(const [i,line] of p.route.slice(1).entries())add(1+i,'',line);
+      checks.add('按命中路线核对每一格，改变岔路后重新计算问号房。');
+    }
     if (noPick.length) opening(100,'未指定',noPick.join('、') + ' 按未消耗开局奖励次数计算。若领取扭蛋、卷轴等影响奖励的选项，请先指定领取再核对。');
 
     const bagTargets = hits.filter(({n})=>n.kind==='relic');
@@ -236,7 +242,7 @@ const SpireRoute = (() => {
     }
     if (ok && bonuses.length) {
       const extra=section('可选加分 · 不影响必选结果');
-      for(const p of proofs.filter(p=>p.optional)) extra(0,'+'+p.optional.weight+' · '+p.tag,p.body,p.note);
+      for(const p of proofs.filter(p=>p.optional)) extra(0,'+'+p.optional.weight+' · '+p.tag,p.body,[p.note,...(p.route||[])].filter(Boolean).join(' '));
       for (const bonus of bonuses) {
         if(!bonus.rule && !tools.verified) continue;
         const maybe=witnesses(bonus.rule,run,tools,bonus.path);
@@ -257,7 +263,7 @@ const SpireRoute = (() => {
       }
     }
     for (const group of grouped) group.items.sort((l,r)=>l.order-r.order);
-    const note = '按场次、进店次数和事件队列分别核对。不同队列之间没有固定先后，地图岔路需在游戏内选择。';
+    const note = proofs.some(p=>p.route)?'房间按路线图复算。战斗奖励、首店、事件序列各自按条件计算，地图上的事件落点不能保证触发某一事件。':'按场次、进店次数和事件队列分别核对。不同队列之间没有固定先后，地图岔路需在游戏内选择。';
     return {heading,lobby,note,checks:[...checks],groups:grouped.filter(g=>g.items.length)};
   }
   const multi = r => r.players.length>1;

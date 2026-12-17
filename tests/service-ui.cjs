@@ -258,6 +258,7 @@ async function run() {
     assert.deepEqual(errors, []);
     await require('./editor-ui.cjs')(browser,origin);
     await require('./phase-b-ui.cjs')(browser,origin);
+    await require('./phase-c-ui.cjs')(browser,origin);
     console.log('Service browser passed: event ranks and route clipboard, shop guide, reuse/fresh, Beta switching, compact gzip, detail retry/cache, rate limit, partial retry, cancellation, GPU advisory, saved, mobile');
   } finally {
     service.kill();

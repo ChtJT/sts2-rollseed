@@ -233,6 +233,17 @@ const SpireDrill=(()=>{
         if(r.take) notes.push('选择 '+name(r.take)+'。');
         if(r.excluded?.length) notes.push('排除 '+names(r.excluded)+' 后推算。');
       }
+      if(r.kind==='path') {
+        tags.push('总层 '+r.from+'–'+r.to);
+        const same=row.route?.request && row.route.request.golden===r.request.golden &&
+          row.route.request.juzu_from===r.request.juzu_from && row.route.request.path.join('/')===r.request.path.join('/');
+        const lines=SpirePath.text(same?row.route.steps:[],r.request);
+        body='从左往右按列 0–6，依次走 '+r.request.path.join(' / ');
+        if(r.first_shop_after!=null)notes.push('开局连续打 '+r.first_shop_after+' 场普通战后直接进首店。');
+        if(r.request.golden)notes.push('第二幕进图前需持有黄金罗盘。');
+        if(r.request.juzu_from)notes.push('总层 '+r.request.juzu_from+' 起至少一人持有佛珠手链。');
+        return {act,path,tag:tags.join(' · '),body,note:notes.join(' '),events,optional,route:lines};
+      }
       if(r.kind==='eventorder') {
         tags.push(r.basis==='raw'?'原始顺序':'有效顺序');
         const line=v=>name(v.event)+'（'+number(v)+'）';

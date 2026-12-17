@@ -167,6 +167,7 @@ impl Scope {
 pub(super) struct Compiler<'a> {
     parties: &'a [Party],
     pub bonus: Vec<Bonus>,
+    pub route: Option<std::sync::Arc<crate::map::selector::Criterion>>,
     nodes: usize,
     targets: usize,
 }
@@ -176,6 +177,7 @@ impl<'a> Compiler<'a> {
         Self {
             parties,
             bonus: vec![],
+            route: None,
             nodes: 0,
             targets: 0,
         }
@@ -282,6 +284,21 @@ impl<'a> Compiler<'a> {
                 "seats" => Scope::parse(n.get("seats"), size)?.wrap(path, parts, size)?,
                 _ => return Err("未知条件组合。".into()),
             }
+        } else if n["card"] == "path" {
+            ensure(
+                !bound && self.p().version == Version::Beta115,
+                "路线是 v0.115.0 的全队条件。",
+            )?;
+            ensure(
+                self.route.is_none(),
+                "请将所有房间目标放在同一路线卡中，避免不同岔路分别满足。",
+            )?;
+            let rule = std::sync::Arc::new(crate::map::selector::Criterion::parse(n, self.p())?);
+            if can_score && !bonus && !in_bonus {
+                rule.feasible(self.p())?;
+            }
+            self.route = Some(rule.clone());
+            Expr::new(path, Form::Route(rule))
         } else {
             let scope = Scope::parse(n.get("who"), size)?;
             ensure(!bound || scope == Scope::Any, "人数组内不能另行指定席位。")?;

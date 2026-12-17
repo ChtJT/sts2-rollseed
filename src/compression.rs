@@ -35,7 +35,15 @@ pub fn accepts_gzip(headers: &HeaderMap) -> bool {
     wildcard
 }
 
-/// Only used for the bounded, non-streaming assets, catalog and inspections.
+/// Pre-compress the fixed public sources once when registering service routes.
+pub fn asset_gzip(raw: &[u8]) -> Option<axum::body::Bytes> {
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(raw).ok()?;
+    let bytes = gzip.finish().ok()?;
+    (bytes.len() < raw.len()).then(|| bytes.into())
+}
+
+/// Only used for the bounded, non-streaming catalog and inspections.
 /// Authentication errors and long-running NDJSON never pass through here.
 pub async fn buffered(mut response: Response, enabled: bool) -> Response {
     response.headers_mut().insert(

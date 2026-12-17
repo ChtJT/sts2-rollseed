@@ -176,6 +176,7 @@ fn marginal(check: &Check, model: &Model<'_>, i: usize) -> f64 {
 }
 
 enum Chance<'a> {
+    Omitted,
     Fixed(&'a str, f64),
     And(Vec<Chance<'a>>),
     Or(Vec<Chance<'a>>),
@@ -220,6 +221,8 @@ impl<'a> Chance<'a> {
                 paths.insert(&e.path);
                 let p = match form {
                     Form::Classic(v) => m.chance(v, seat),
+                    // No independent probability model for a connected walk.
+                    Form::Route(_) => return Self::Omitted,
                     Form::Advanced(c) => marginal(c, m, seat.unwrap_or(0)),
                     _ => unreachable!(),
                 };
@@ -230,6 +233,7 @@ impl<'a> Chance<'a> {
 
     fn probability(&self, skip: &str) -> Option<f64> {
         match self {
+            Self::Omitted => None,
             Self::Fixed(id, p) => (*id != skip).then_some(*p),
             Self::Invert(c) => Some(1. - c.probability(skip)?),
             Self::And(v) => v

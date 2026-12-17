@@ -94,7 +94,8 @@ fn respond(id: &Value, modern: bool, mut value: Value) -> io::Result<()> {
 fn tool_result(id: &Value, modern: bool, data: Result<Value, String>) -> io::Result<()> {
     let result = match data {
         Ok(v) => {
-            json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
+            let failed = v.get("error").is_some_and(Value::is_string);
+            json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":failed})
         }
         Err(message) => json!({"content":[{"type":"text","text":message}],"isError":true}),
     };

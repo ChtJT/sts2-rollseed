@@ -1,9 +1,10 @@
+mod assets;
 mod cache;
 mod compression;
 mod flight;
 mod service;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, FromRequest, Request, State, rejection::JsonRejection},
     http::{StatusCode, header},
@@ -17,6 +18,7 @@ use spirelens::{
     install,
     search::{DetailedInspection as Inspection, Plan, Request as Query, max_workers},
 };
+use std::sync::Arc;
 use std::{io::Write, process::Command};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -61,11 +63,13 @@ async fn catalog_json(
         "seed_cache":app.as_ref().is_some_and(|a|a.cache.is_some()),
         "server_version":env!("CARGO_PKG_VERSION"),"spec_schema":2,
         "effects":(version==Version::Beta115).then(spirelens::effects::catalog),
+        "route_maps":version==Version::Beta115,
         "detailed_rewards":version.detailed_rewards(),
         "names":names,"solo":catalog::options(false),"multi":catalog::options(true),"ancients":catalog::ANCIENTS})).into_response()
 }
 async fn inspect(
     State(app): State<service::App>,
+    slot: Option<Extension<Arc<tokio::sync::OwnedSemaphorePermit>>>,
     body: Result<Json<Inspection>, JsonRejection>,
 ) -> Response {
     let query = match body {
@@ -73,37 +77,50 @@ async fn inspect(
         Err(e) => return bad(e.body_text()),
     };
     let simulation = app.as_ref().is_some_and(|s| s.limits.simulate_eight);
-    if let Some(cache) = app.as_ref().and_then(|a| a.cache.as_ref()) {
+    let pending = if let Some(cache) = app.as_ref().and_then(|a| a.cache.as_ref()) {
         let code = match query.normalized_seed(simulation) {
             Ok(code) => code,
             Err(e) => return bad(e),
         };
         let key = cache::inspect_key(&query, &code);
-        let (source, bytes) = if let Some(bytes) = cache.inspect(&key) {
-            ("hit", bytes)
-        } else {
-            let value = match query.inspect_for_simulation(simulation) {
-                Ok(v) => v,
-                Err(e) => return bad(e),
-            };
-            let bytes =
-                axum::body::Bytes::from(serde_json::to_vec(&value).unwrap().into_boxed_slice());
-            cache.keep_inspection(key, bytes.clone());
-            ("miss", bytes)
+        if let Some(bytes) = cache.inspect(&key) {
+            return inspect_response("hit", bytes);
+        }
+        Some((cache, key))
+    } else {
+        None
+    };
+    let result = if let Some(service) = &app
+        && (query.route.is_some() || query.spec.as_ref().is_some_and(|s| s.has_route()))
+    {
+        let Some(Extension(slot)) = slot else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "路线分析暂不可用。");
         };
-        return (
-            [
-                ("content-type", "application/json"),
-                ("x-spirelens-inspect", source),
-            ],
-            bytes,
-        )
-            .into_response();
+        service.inspect_route(query, slot).await
+    } else {
+        query.inspect_for_simulation(simulation)
+    };
+    let value = match result {
+        Ok(v) => v,
+        Err(e) => return bad(e),
+    };
+    if let Some((cache, key)) = pending {
+        let bytes = axum::body::Bytes::from(serde_json::to_vec(&value).unwrap().into_boxed_slice());
+        cache.keep_inspection(key, bytes.clone());
+        return inspect_response("miss", bytes);
     }
-    match query.inspect_for_simulation(simulation) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => bad(e),
-    }
+    Json(value).into_response()
+}
+
+fn inspect_response(source: &'static str, bytes: axum::body::Bytes) -> Response {
+    (
+        [
+            ("content-type", "application/json"),
+            ("x-spirelens-inspect", source),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn search(State(app): State<service::App>, req: Request) -> Response {
@@ -202,12 +219,14 @@ async fn check_site(State(app): State<service::App>, mut req: Request, next: Nex
                 "单种分析请求过多，请稍后重试。",
             );
         };
+        let slot = Arc::new(slot);
+        req.extensions_mut().insert(slot.clone());
         Some(slot)
     } else {
         None
     };
     let buffered = app.is_some()
-        && req.uri().path() != "/api/search"
+        && matches!(req.uri().path(), "/api/catalog" | "/api/inspect")
         && req.method() != axum::http::Method::HEAD;
     let gzip = buffered && compression::accepts_gzip(req.headers());
     // The streaming body is produced after the handler returns. This only
@@ -237,104 +256,8 @@ async fn check_site(State(app): State<service::App>, mut req: Request, next: Nex
         "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'".parse().unwrap());
     res
 }
-fn asset(mime: &'static str, content: &'static str) -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, mime)], content)
-}
 fn routes(app: service::App) -> Router {
-    Router::new()
-        .route(
-            "/",
-            get(|| async {
-                asset(
-                    "text/html; charset=utf-8",
-                    include_str!("../web/index.html"),
-                )
-            }),
-        )
-        .route(
-            "/style.css",
-            get(|| async { asset("text/css; charset=utf-8", include_str!("../web/style.css")) }),
-        )
-        .route(
-            "/editor.css",
-            get(|| async { asset("text/css; charset=utf-8", include_str!("../web/editor.css")) }),
-        )
-        .route(
-            "/effects.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("../web/effects.js"),
-                )
-            }),
-        )
-        .route(
-            "/drill.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("../web/drill.js"),
-                )
-            }),
-        )
-        .route(
-            "/spec.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("../web/spec.js"),
-                )
-            }),
-        )
-        .route(
-            "/editor.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("../web/editor.js"),
-                )
-            }),
-        )
-        .route(
-            "/app.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("../web/app.js"),
-                )
-            }),
-        )
-        .route(
-            "/tower.svg",
-            get(|| async { asset("image/svg+xml", include_str!("../web/tower.svg")) }),
-        )
-        .route(
-            "/history.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("../web/history.js"),
-                )
-            }),
-        )
-        .route(
-            "/search.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("../web/search.js"),
-                )
-            }),
-        )
-        .route(
-            "/route.js",
-            get(|| async {
-                asset(
-                    "text/javascript; charset=utf-8",
-                    include_str!("../web/route.js"),
-                )
-            }),
-        )
+    assets::routes(app.is_some())
         .route("/api/catalog", get(catalog_json))
         .route("/api/search", post(search))
         .route("/api/inspect", post(inspect))

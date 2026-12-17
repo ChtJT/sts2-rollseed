@@ -1,0 +1,88 @@
+.path-control, .path-block, .atlas-side, .atlas-next, .atlas-settings { display:grid; gap:.72rem; min-width:0 }
+.path-control { margin-top:.7rem; padding:.8rem; background:#0c121c99; border:1px solid var(--line); border-radius:10px; font-size:13px }
+.path-control small, .atlas small { white-space:normal; font-size:12px; color:var(--muted); line-height:1.55 }
+.path-fields, .path-field, .path-count, .path-tick, .path-chip, .atlas-heading, .atlas-code, .atlas-tabs, .atlas-buttons {
+  display:flex; align-items:center; gap:.44rem; flex-wrap:wrap; min-width:0
+}
+.path-control strong { font-size:13px; color:var(--gold2); font-weight:600 }
+.path-control select, .path-control input, .atlas input { min-width:0; max-width:100%; padding:.4rem .55rem; font-size:13px }
+.path-count b { flex:1; min-width:3em; font-weight:500 }
+.path-control .path-field input[type=number], .atlas .path-field input[type=number] { width:4.9em }
+.path-count { border-bottom:1px solid #ffffff0b; padding-bottom:.35rem }
+.path-tick { cursor:pointer }
+.path-tick input[type=checkbox] { accent-color:var(--gold); width:16px; height:16px; flex:none; margin:0 }
+.path-prefix { display:grid; gap:5px; min-width:0 }
+.path-prefix input { width:100% }
+.path-block { gap:.48rem; padding-block:.68rem; border-block:1px solid var(--line) }
+.path-chip { background:var(--raise); border-radius:14px; padding:0 .2rem 0 .6rem; color:var(--gold2) }
+.path-control .path-del { display:inline-flex; align-items:center; justify-content:center; padding:0; width:26px; height:28px; font-size:18px }
+.path-control .path-add, .path-control .path-order { margin-left:auto; color:var(--gold) }
+
+.atlas { display:grid; grid-template-columns:minmax(300px,1.2fr) minmax(290px,1fr); gap:1rem; align-items:start; padding:.4rem 0; width:100%; min-width:0 }
+.atlas-chart, .atlas-summary, .atlas-settings, .atlas-trace { min-width:0; background:var(--bg2); border:1px solid var(--line); border-radius:12px; padding:.88rem }
+.atlas-chart { background:radial-gradient(ellipse at 50% 12%, #24354a85, transparent 64%), #0a1019 }
+.atlas-chart .hint, .atlas-summary .hint { margin:.35rem 0 0; line-height:1.55; font-size:12px }
+.atlas-heading { justify-content:space-between }
+.atlas-heading b, .atlas-heading strong { font-size:14px }
+.atlas-heading .atlas-total { font:500 12px var(--mono);color:var(--gold) }
+.atlas-tabs { gap:.22rem; padding:3px; background:var(--bg); border:1px solid var(--line); border-radius:10px }
+.atlas-tabs button { border-color:transparent; border-radius:7px; background:transparent; padding:.4rem .65rem; font-size:13px; color:var(--muted) }
+.atlas-tabs button[aria-pressed=true] { background:#e7c07a20; border-color:#e7c07a55; color:var(--gold2) }
+.atlas-legend { display:flex; flex-wrap:wrap; justify-content:center; gap:6px 12px; margin:1rem 0 .6rem }
+.atlas-legend span { display:inline-flex; align-items:center; gap:4px; font-size:12px; color:var(--muted) }
+.atlas-legend svg { width:17px; height:17px }
+.atlas-board { display:block; width:100%; max-height:76vh; min-height:420px; user-select:none }
+.atlas-floor,.atlas-col,.atlas-mark { font:12px var(--mono); fill:var(--muted); text-anchor:middle }
+.atlas-col { fill:var(--gold) }
+.atlas-edge { fill:none; stroke:#425169; opacity:.8; stroke-width:1.6; stroke-dasharray:4 4; stroke-linecap:round }
+.atlas-edge.used, .atlas-edge.live { stroke-width:3; stroke-dasharray:none; opacity:1; stroke:var(--gold) }
+.atlas-edge.live { stroke:var(--ok); stroke-dasharray:3 4 }
+.atlas-target { fill:transparent }
+.atlas-disc { fill:#141e2d; stroke:#425169; stroke-width:1.2 }
+.atlas-symbol { fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round }
+.room-Monster { color:#aebdd1 }
+.room-Elite,.room-Boss { color:#ff9485 }
+.room-Event, .room-Unknown { color:#96cafa }
+.room-Shop,.room-Treasure { color:#f1c27c }
+.room-Ancient { color:#ceb5ed }
+.room-RestSite { color:#8dd6b5 }
+.atlas-node[role=button] { cursor:pointer; outline:none }
+.atlas-node.chosen .atlas-disc { stroke:var(--gold); stroke-width:2.5; fill:#382d20 }
+.atlas-node.possible .atlas-disc { stroke:var(--ok); stroke-width:2.5; fill:#153329 }
+.atlas-node.here .atlas-target, .atlas-node[role=button]:hover .atlas-target, .atlas-node:focus-visible .atlas-target { stroke:#f6e4b4; stroke-width:2.2 }
+.atlas-node:focus-visible .atlas-target { stroke:white; stroke-width:3.5 }
+.atlas-wild { fill:#b5d7ff }
+.atlas-mark { fill:#0d1928; font-weight:bold }
+.atlas-summary { border-color:var(--line2); background:linear-gradient(110deg,#282520,#172132) }
+.atlas-current { margin:.7rem 0 .28rem; font-size:17px; color:var(--gold2); font-weight:600; outline:none }
+.atlas-next { gap:.4rem }
+.atlas-next .next-point { text-align:left; align-items:start; display:grid; gap:.3rem; color:var(--ok); border-color:#8fd19e48; padding:.75rem; background:#8fd19e0b }
+.atlas-next .next-point:hover { border-color:var(--ok);background:#8fd19e19 }
+.atlas-buttons button, .atlas-code button { font-size:13px; padding:.5rem .65rem }
+.atlas-buttons button { flex:1; white-space:nowrap }
+.atlas-code { flex-wrap:nowrap }
+.atlas-code input { flex:1; font:14px var(--mono);letter-spacing:.03em }
+.atlas-copy { width:100% }
+.atlas-settings { font-size:13px; gap:.5rem }
+.atlas-trace { font-size:13px; padding:.6rem }
+.atlas-trace summary { padding:.22rem; cursor:pointer; color:var(--gold2) }
+.atlas-trace .trace-step { display:block; width:100%; margin-top:3px; background:none; border-color:transparent; text-align:left; font-size:13px; padding:.35rem .5rem; color:var(--muted) }
+.atlas-trace .trace-step.mystery { color:var(--blue) }
+.atlas-trace .trace-step:hover { background:var(--raise); border-color:var(--line2) }
+@media(max-width:760px) {
+  .atlas { grid-template-columns:minmax(0,1fr); gap:.72rem }
+  .atlas-side { display:contents }
+  .atlas-summary { grid-row:1 }
+  .atlas-floor,.atlas-col { font-size:16px }
+  .atlas-chart,.atlas-summary,.atlas-settings { padding:.7rem }
+  .atlas-heading { gap:.4rem }
+  .atlas-legend { gap:5px 9px; margin:.7rem 0 }
+  .atlas-chart .atlas-board { min-height:0; max-height:none }
+  .atlas-tabs button { padding:.42rem .5rem }
+  .path-control { padding:.65rem }
+  .path-count { gap:.3rem }
+  .path-count label { font-size:12px }
+  .path-control .path-field input[type=number] { width:4.45em; padding:.38rem }
+  .path-control input,.atlas-code input { font-size:16px }
+  .path-control .path-del { height:34px; width:30px }
+}

@@ -1,0 +1,54 @@
+{
+  "spec": {
+    "schema": 2,
+    "party": {
+      "version": "0.115.0",
+      "players": [
+        "Ironclad"
+      ],
+      "ascension": 1
+    },
+    "scenarios": [
+      {
+        "picks": [
+          ""
+        ]
+      }
+    ],
+    "root": {
+      "op": "all",
+      "children": [
+        {
+          "card": "path",
+          "floor": {
+            "basis": "total",
+            "from": 1,
+            "to": 10
+          },
+          "counts": {
+            "elite": {
+              "min": 2
+            },
+            "shop": {
+              "min": 1
+            }
+          },
+          "unknown": {
+            "resolve": "Event"
+          },
+          "order": [
+            "Shop",
+            "Elite"
+          ]
+        }
+      ]
+    },
+    "rank": {
+      "by": "bonus",
+      "tiebreak": "seed"
+    }
+  },
+  "start": "000000000000",
+  "limit": 2,
+  "budget": 2000
+}

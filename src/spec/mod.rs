@@ -12,7 +12,7 @@ mod compile;
 mod drill;
 mod expr;
 mod forecast;
-use expr::{Expr, Form, Truth};
+use expr::{Evaluation, Expr, Form, RouteMemo, Truth};
 
 type Result<T> = std::result::Result<T, String>;
 type Id = &'static str;
@@ -52,6 +52,7 @@ pub struct Program {
     must: Option<Expr>,
     bonus: Vec<Bonus>,
     exact: bool,
+    route: Option<std::sync::Arc<crate::map::selector::Criterion>>,
 }
 
 #[derive(Debug)]
@@ -115,6 +116,7 @@ impl Program {
         let mut compiler = compile::Compiler::new(&parties);
         let must = compiler.root(spec.root)?;
         let bonus = compiler.bonus;
+        let route = compiler.route;
         let mut party = parties[0].clone();
         let (filter, exact) = if parties.len() > 1 {
             // A later scenario can match even when the first pick isn't
@@ -135,6 +137,7 @@ impl Program {
                 must,
                 bonus,
                 exact,
+                route,
             },
         ))
     }
@@ -145,6 +148,15 @@ impl Program {
     pub(crate) fn needs_evaluation(&self) -> bool {
         !self.exact
     }
+    pub fn has_route(&self) -> bool {
+        self.route.is_some()
+    }
+    pub fn route_error(&self) -> Option<&'static str> {
+        self.route
+            .as_ref()
+            .is_some_and(|c| c.exhausted())
+            .then_some(crate::map::selector::TOO_COMPLEX)
+    }
     pub fn ranked(&self) -> bool {
         !self.bonus.is_empty()
     }
@@ -152,7 +164,7 @@ impl Program {
         &self.parties[i]
     }
 
-    fn qualified(&self, r: &Run<'_>) -> bool {
+    fn qualified(&self, r: &Evaluation<'_>) -> bool {
         r.can_pick()
             && self
                 .must
@@ -165,20 +177,37 @@ impl Program {
         if self.exact {
             return true;
         }
+        let memo = RouteMemo::new();
         if self.parties.len() == 1 {
-            return self.qualified(run);
+            return self.qualified(&Evaluation(run, &memo));
         }
         self.parties
             .iter()
-            .any(|p| self.qualified(&Run::new(run.code(), p)))
+            .any(|p| self.qualified(&Evaluation(&Run::new(run.code(), p), &memo)))
+    }
+
+    // The scanner verified mandatory predicates for this seed already. With
+    // one scenario and no bonuses there is no additional choice to compute.
+    pub(crate) fn confirmed(&self, code: &str, compact: bool) -> Match {
+        if compact && self.parties.len() == 1 && self.bonus.is_empty() {
+            return Match {
+                index: 0,
+                score: 0,
+                explain: json!({"hits":[],"unknown":[]}),
+            };
+        }
+        self.best(code, !compact)
+            .expect("projection checked before rendering")
     }
 
     /// Choose the highest-scoring qualifying scenario. Keep the earlier one
     /// on ties, so a compact result and its later inspection always agree.
     pub fn best(&self, code: &str, verbose: bool) -> Option<Match> {
         let mut best: Option<Match> = None;
+        let memo = RouteMemo::new();
         for (index, party) in self.parties.iter().enumerate() {
-            let run = Run::new(code, party);
+            let state = Run::new(code, party);
+            let run = Evaluation(&state, &memo);
             if !self.qualified(&run) {
                 continue;
             }
@@ -228,9 +257,61 @@ impl Program {
 }
 
 impl Match {
+    pub(crate) fn route(&self) -> Option<crate::map::RouteRequest> {
+        let proof = self.explain["witnesses"]
+            .as_array()?
+            .iter()
+            .find(|e| e["result"]["kind"] == "path")?;
+        serde_json::from_value(proof["result"]["request"].clone()).ok()
+    }
     pub(crate) fn annotate(self, item: &mut Value, compact: bool) {
         item["scenario"] = json!(self.index + 1);
         item["score"] = json!(self.score);
         item[if compact { "bonus" } else { "explain" }] = self.explain;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::{Request, Scan};
+
+    #[test]
+    fn branch_budget_is_unknown_even_under_not_and_keeps_checkpoint() {
+        let mut raw: Value =
+            serde_json::from_str(include_str!("../../examples/phase-c.json")).unwrap();
+        let leaf = raw["spec"]["root"]["children"][0].take();
+        raw["spec"]["root"] = json!({"op":"not","children":[leaf]});
+        raw["limit"] = json!(200);
+        raw["compact"] = json!(true);
+        let q: Request = serde_json::from_value(raw).unwrap();
+        let mut scan = Scan::new(q, false).unwrap();
+        let mut frame = scan.initial();
+        while frame.found == 0 {
+            frame = scan.advance(false).unwrap_or(frame);
+        }
+        assert!(!frame.done);
+        let prog = scan.request().spec.as_ref().unwrap();
+        let rule = prog.route.as_ref().unwrap();
+        let party = prog.party(0);
+        let run = Run::new(&frame.next, party);
+        let memo = RouteMemo::new();
+        memo.set(rule.find_with_limit(&frame.next, party, 1))
+            .unwrap();
+        assert_eq!(
+            prog.must
+                .as_ref()
+                .unwrap()
+                .eval(&Evaluation(&run, &memo), None),
+            Truth::Unknown
+        );
+        let last = scan.advance(true).unwrap();
+        assert!(last.done && last.error.is_some());
+        assert_eq!(last.stop_reason, Some("route_limit"));
+        assert_eq!(
+            (last.next, last.scanned, last.found),
+            (frame.next, frame.scanned, frame.found)
+        );
+        assert!(last.results.is_empty());
     }
 }

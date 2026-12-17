@@ -1,6 +1,33 @@
 use super::{Kind, Rule, Run, drill};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+    ops::Deref,
+};
+
+/// All scenarios of one seed share their map, explicit modifiers and path
+/// criterion. Evaluate it lazily only once, including when collecting proof.
+pub(super) type RouteMemo = OnceCell<Result<Option<crate::map::RouteRequest>, ()>>;
+pub(super) struct Evaluation<'a>(pub &'a Run<'a>, pub &'a RouteMemo);
+impl<'a> Deref for Evaluation<'a> {
+    type Target = Run<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+impl Evaluation<'_> {
+    fn path(
+        &self,
+        rule: &crate::map::selector::Criterion,
+    ) -> Result<Option<&crate::map::RouteRequest>, ()> {
+        self.1
+            .get_or_init(|| rule.find(self.code(), self.party))
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(|_| ())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Truth {
@@ -52,6 +79,7 @@ pub(super) struct Expr {
 #[derive(Debug)]
 pub(super) enum Form {
     Classic(Rule),
+    Route(std::sync::Arc<crate::map::selector::Criterion>),
     All(Vec<Expr>),
     Any(Vec<Expr>),
     Not(Box<Expr>),
@@ -115,7 +143,7 @@ fn seats(r: &Run<'_>, mask: u8) -> impl Iterator<Item = usize> {
 
 // For up to four players an occupancy bitset covers every assignment and
 // avoids factorial backtracking. Unknown rows can establish possibility only.
-fn cover(parts: &[Expr], r: &Run<'_>, distinct: bool) -> Truth {
+fn cover(parts: &[Expr], r: &Evaluation<'_>, distinct: bool) -> Truth {
     if !distinct {
         return Truth::all(
             parts
@@ -156,7 +184,7 @@ fn cover(parts: &[Expr], r: &Run<'_>, distinct: bool) -> Truth {
 
 // Reconstruct one assignment only when explaining a match. With a maximum
 // of four seats an ordered walk is cheap and handles non-greedy matchings.
-fn assign(parts: &[Expr], r: &Run<'_>, used: u8, out: &mut Vec<usize>) -> bool {
+fn assign(parts: &[Expr], r: &Evaluation<'_>, used: u8, out: &mut Vec<usize>) -> bool {
     let Some((first, rest)) = parts.split_first() else {
         return true;
     };
@@ -180,9 +208,10 @@ impl Expr {
             form,
         }
     }
-    pub fn eval(&self, r: &Run<'_>, seat: Option<usize>) -> Truth {
+    pub fn eval(&self, r: &Evaluation<'_>, seat: Option<usize>) -> Truth {
         match &self.form {
             Form::Classic(v) => v.eval(r, seat).into(),
+            Form::Route(rule) => r.path(rule).map_or(Truth::Unknown, |p| p.is_some().into()),
             Form::All(v) => Truth::all(v.iter().map(|e| e.eval(r, seat))),
             Form::Any(v) => Truth::at_least(v.iter().map(|e| e.eval(r, seat)), 1),
             Form::Not(e) => e.eval(r, seat).negate(),
@@ -200,6 +229,7 @@ impl Expr {
     pub fn project(&self) -> (Option<Rule>, bool) {
         match &self.form {
             Form::Classic(rule) => (Some(rule.clone()), true),
+            Form::Route(_) => (None, false),
             Form::Advanced(c) => (c.anchor(), false),
             Form::Not(expr) => {
                 let (v, exact) = expr.project();
@@ -269,7 +299,7 @@ impl Expr {
         }
     }
 
-    pub fn trace(&self, r: &Run<'_>, seat: Option<usize>, ev: &mut Evidence) {
+    pub fn trace(&self, r: &Evaluation<'_>, seat: Option<usize>, ev: &mut Evidence) {
         if self.eval(r, seat) != Truth::Yes {
             return;
         }
@@ -317,6 +347,14 @@ impl Expr {
             }
             _ => {
                 let requires = match &self.form {
+                    Form::Route(rule) => {
+                        if let Ok(Some(req)) = r.path(rule) {
+                            ev.witnesses.push(
+                                json!({"path":self.path,"seat":null,"result":rule.proof(req)}),
+                            );
+                        }
+                        vec!["依次沿指定相邻节点行走。问号房实际类型不保证具体事件。".to_string()]
+                    }
                     Form::Advanced(c) => {
                         if let Some(result) = c.witness(r, seat) {
                             ev.witnesses.push(

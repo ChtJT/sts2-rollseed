@@ -11,6 +11,7 @@ const SpireSpec = (() => {
   const groups = ['all','any','not','players'];
   const personal = new Set(['opening','capsule','card','potion','gold','shopcard','shoprelic','shoppotion','shop','relic','outcome']);
   const E=typeof module!=='undefined' && module.exports?require('./effects.js'):SpireEffects;
+  const P=typeof module!=='undefined' && module.exports?require('./path.js'):SpirePath;
   const actions=E.actions;
   const buckets=['all','any','none'];
   const group=(kind,children,min=1)=>({kind,children,min});
@@ -20,7 +21,7 @@ const SpireSpec = (() => {
   const need=(ok,msg='条件格式不正确，请检查分享码。')=>{ if (!ok) throw new Error(msg); };
   const fields=(x,list)=>need(object(x) && Object.keys(x).every(k=>list.includes(k)),
     '存在无法识别的选项，需要新版引擎。');
-  const evidence=E.evidence;
+  const evidence=n=>n.kind==='path'?'gated':E.evidence(n);
   const values=n=>n.values || {all:n.value?[n.value]:[],any:[],none:[]};
   const flat=n=>buckets.flatMap(k=>values(n)[k]);
   function selection(n,bucket,value,remove=false) {
@@ -45,6 +46,7 @@ const SpireSpec = (() => {
       if (n.kind==='players') g.seats={mode:'atLeast',k:n.min};
       return g;
     }
+    if(n.kind==='path') return {card:'path',...JSON.parse(JSON.stringify(n.route)),...base};
     const slot=values(n);
     const a={...base,card:cards[n.kind],kind:n.kind,who:encodeSeat(n),act:n.act??1,
       slots:{value:{all:[...slot.all],any:[...slot.any],none:[...slot.none]}},
@@ -89,7 +91,7 @@ const SpireSpec = (() => {
     const [picks,...alternatives]=scenes;
     fields(spec.rank,['by','tiebreak']);
     need(spec.rank.by==='bonus' && spec.rank.tiebreak==='seed');
-    let nodes=0,items=0;
+    let nodes=0,items=0,paths=0;
     function decode(x,depth=0,bound=false) {
       need(object(x) && depth<=10 && ++nodes<=100,'条件最多 100 项、10 层。');
       const mode=x.mode??'must',weight=x.weight??1;
@@ -106,6 +108,13 @@ const SpireSpec = (() => {
             (x.seats.mode==='same' ? (x.seats.k??1)===1 : count(x.seats.k,1,size)),'同一人组合的席位条件无效。');
         } else need(!Object.hasOwn(x,'seats'));
         return {...group(seats?'players':x.op,x.children.map(c=>decode(c,depth+1,bound||seats)),seats?x.seats.k??1:1),...base};
+      }
+      if(x.card==='path') {
+        need(!bound&&beta&&++paths===1,'v0.115.0 的路线条件适用于全队。请把所有房间目标合在一张卡内。');
+        const route={...x};
+        for(const k of ['mode','weight','card'])delete route[k];
+        P.validate(route,p);
+        return {kind:'path',value:'Route',route:JSON.parse(JSON.stringify(route)),act:1,from:1,to:1,tier:'Common',who:0,...base};
       }
       const raw=x;
       const {x:baseCard,deep,order}=E.unpack(x,p.version,(n,v)=>{
@@ -244,7 +253,7 @@ const SpireSpec = (() => {
           allowBonus && !bonus && n.kind==='all',path+'.'+(i+1))).filter(Boolean);
         if (!parts.length) return null;
         rule=group(n.kind,parts,n.min);
-      } else if (n.kind==='outcome' || n.order || n.deep || n.distinct || n.take) {
+      } else if (n.kind==='outcome' || n.kind==='path' || n.order || n.deep || n.distinct || n.take) {
         advanced=true;
         rule=null;
       } else rule=buildCard(n,party.players.length,bound);

@@ -132,12 +132,36 @@ def domain(c):
     assert r["matched"] and r["scenario"] == 2 and r["players"][0]["pick"] == "neows_bones"
     guide = c.tool("route_guide", args)
     assert guide["matches"] and "羞耻" in guide["text"] and guide["score"] == 5
+    # A multi-scenario search has only a coarse projection. The guide must
+    # use P1's actual reward under the winning pick, not the projected map.
+    picked = sample("phase-b")["spec"]
+    gold = str(r["players"][0]["fights"][0]["gold"])
+    picked["root"]["children"].append(dict(card="combat", kind="gold", slots=dict(value=dict(all=[gold]))))
+    choice = c.tool("route_guide", dict(args, spec=picked))
+    assert choice["scenario"] == 2 and any(s["kind"] == "gold" and s["value"] == gold and
+           s["who"] == 1 and s["position"] == 1 for s in choice["steps"])
     for method in ["inspect", "route_guide"]:
         c.tool(method, {**args, "party": PARTY}, fails=True)
     c.tool("search", {**special, "party": PARTY}, fails=True)
+    assert catalog["route_maps"]
+    paths = sample("phase-c")
+    match = c.tool("search", paths)
+    assert match["next"] == "00000000000B" and "route" not in match["results"][0]
+    args = dict(seed="000000000002", spec=paths["spec"])
+    replay = c.tool("inspect", args)
+    assert replay["matched"] and replay["route"]["request"]["path"] == ["3455545545"]
+    guide = c.tool("route_guide", args)
+    assert guide["matches"] and "3455545545" in guide["text"]
+    path = next(s for s in guide["steps"] if s["kind"] == "path")
+    assert path["columns"] == "3455545545" and path["rooms"] == replay["route"]["steps"]
+    assert "F4 列5 问号→普通战" in guide["text"] and "F8 列5 问号→事件" in guide["text"]
+    basic = dict(seed="MAP14", party=dict(version="0.115.0", players=["Ironclad"], ascension=0))
+    assert c.tool("inspect", dict(basic, route=dict(path=["3323"])))["route"]["steps"][-1]["room"] == "Event"
+    c.tool("inspect", dict(basic, route=dict(path=["399"])), fails=True)
     for release in catalog["versions"]:
         party = {**PARTY, "version": release["version"]}
         inventory = c.tool("catalog", {"party": party})
+        assert inventory["route_maps"] == (release["version"] == "0.115.0")
         for kind in inventory["kinds"]:
             page = c.tool("catalog", {"party": party, "kind": kind, "limit": 1})
             assert page["total"] > 0 and len(page["items"]) == 1, (release, kind, page)

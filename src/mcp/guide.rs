@@ -1,5 +1,5 @@
-//! A guide reports the witnesses of this exact filter. The separate sequences
-//! do not establish a path through map coordinates.
+//! Report the witnesses of this exact query. Only a verified path witness
+//! establishes a sequence of map coordinates.
 use super::name;
 use crate::{
     catalog::{EventRule, Party, Version},
@@ -435,8 +435,8 @@ impl Guide {
         let (base, filter, program) = match (self.party, self.filter, self.spec) {
             (Some(p), f, None) => (p, f, None),
             (None, None, Some(raw)) => {
-                let (p, f, s) = crate::spec::Program::compile(raw)?;
-                (p, Some(f), Some(s))
+                let (p, _, s) = crate::spec::Program::compile(raw)?;
+                (p, None, Some(s))
             }
             _ => return Err("路线需要 spec 或 party，不能混用两种格式。".into()),
         };
@@ -446,6 +446,9 @@ impl Guide {
         };
         let code = inspection.normalized_seed(false)?;
         let choice = program.as_ref().and_then(|s| s.best(&code, true));
+        if let Some(e) = program.as_ref().and_then(|s| s.route_error()) {
+            return Err(e.into());
+        }
         let party = match (&program, &choice) {
             (Some(s), Some(m)) => s.party(m.index),
             _ => &inspection.party,
@@ -465,7 +468,30 @@ impl Guide {
             filter.as_ref().map(|n| n.matches(&run))
         };
         let mut evidence = Evidence::default();
-        if matched == Some(true)
+        // A v1 projection can omit witnesses, especially when the winning
+        // pick scenario was not the first. Use the actual assignment.
+        let mut classic = Vec::new();
+        let mut additions = vec![];
+        if let Some(m) = &choice {
+            evidence.alternatives = m.explain["alternatives"] == true;
+            for item in m.explain["classic"].as_array().into_iter().flatten() {
+                let rule: Rule = serde_json::from_value(item["rule"].clone())
+                    .map_err(|_| "无法复核命中的条件。")?;
+                let path = item["path"].as_str().unwrap_or("");
+                let excluded = item["excluded"] == true;
+                if is_bonus(&m.explain, path) {
+                    let action = if excluded { "排除" } else { "" };
+                    additions.push(format!("可选加分 · {action}{}", description(&rule)));
+                } else if excluded {
+                    evidence.exclusions.push(description(&rule));
+                } else {
+                    classic.push(rule);
+                }
+            }
+            for rule in &classic {
+                evidence.visit(rule, &run, None);
+            }
+        } else if matched == Some(true)
             && let Some(filter) = &filter
         {
             evidence.visit(filter, &run, None);
@@ -487,7 +513,7 @@ impl Guide {
             .collect::<Vec<_>>()
             .join(" / ");
         let header = format!(
-            "{code} · v{} {} · 进阶 {}\n{seats}\n按普通战、进店次数和事件顺序分别核对，各队列之间没有固定先后。地图岔路需在游戏内选择。",
+            "{code} · v{} {} · 进阶 {}\n{seats}\n按普通战、进店次数和事件顺序分别核对。仅在命中连通路线时列出地图列号。具体事件仍需核对进房条件。",
             version.as_str().unwrap(),
             release.label,
             party.ascension
@@ -508,6 +534,9 @@ impl Guide {
         }
         for exclusion in evidence.exclusions {
             steps.note(0, 3, &format!("排除 · {exclusion}"));
+        }
+        for line in additions {
+            steps.note(0, 5, &line);
         }
         for i in 0..party.players.len() {
             let pick = party.pick(i);
@@ -548,6 +577,46 @@ impl Guide {
                 &format!("领取方案 {} · 本次加分 {}", m.index + 1, m.score),
             );
             include_draws(&m.explain, &mut steps, &mut event_targets);
+            if let Some(req) = m.route() {
+                let walk = req.steps(&code, party)?;
+                let path = m.explain["witnesses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|w| w["result"]["kind"] == "path")
+                    .and_then(|w| w["path"].as_str())
+                    .unwrap_or("");
+                let bonus = is_bonus(&m.explain, path);
+                for (i, columns) in req.path.iter().enumerate() {
+                    let segment: Vec<_> = walk
+                        .iter()
+                        .filter(|s| usize::from(s.act) == i + 1)
+                        .collect();
+                    let label = if bonus {
+                        "可选加分路线"
+                    } else {
+                        "命中路线"
+                    };
+                    let line = segment
+                        .iter()
+                        .map(|s| {
+                            let kind = if s.point == crate::map::Room::Unknown {
+                                format!("问号→{}", s.room.label())
+                            } else {
+                                s.point.label().into()
+                            };
+                            format!("F{} 列{} {kind}", s.af, s.col)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("，");
+                    steps.add(
+                        i + 1,
+                        1,
+                        json!({"kind":"path","columns":columns,"rooms":segment,"bonus":bonus,
+                        "text":format!("{label} {columns} · {line}")}),
+                    );
+                }
+            }
         }
         let mut first_shop = false;
         let mut fights = false;
@@ -635,6 +704,15 @@ impl Guide {
     }
 }
 
+fn is_bonus(explanation: &Value, path: &str) -> bool {
+    explanation["bonusHits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|b| b == path || path.strip_prefix(b).is_some_and(|s| s.starts_with('.')))
+}
+
 fn include_draws<'a>(
     explanation: &'a Value,
     steps: &mut Steps,
@@ -652,12 +730,7 @@ fn include_draws<'a>(
     for entry in explanation["witnesses"].as_array().into_iter().flatten() {
         let x = &entry["result"];
         let path = entry["path"].as_str().unwrap_or("");
-        let bonus = explanation["bonusHits"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|b| b == path || path.strip_prefix(b).is_some_and(|s| s.starts_with('.')));
+        let bonus = is_bonus(explanation, path);
         let act = x["act"].as_u64().unwrap_or(0) as usize;
         let mut parts = Vec::new();
         if bonus {
@@ -667,6 +740,31 @@ fn include_draws<'a>(
             parts.push(format!("P{i}"));
         }
         match x["kind"].as_str().unwrap_or("") {
+            "path" => {
+                let req = &x["request"];
+                parts.push(format!(
+                    "从先古开始按列 0–6 行走，总层 {}–{}，各幕路径 {}",
+                    x["from"],
+                    x["to"],
+                    req["path"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                ));
+                if req["golden"] == true {
+                    parts.push("第二幕按黄金罗盘计算".into())
+                }
+                if let Some(n) = req["juzu_from"].as_u64() {
+                    parts.push(format!("从总层 {n} 开始持有佛珠手链"))
+                }
+                if let Some(n) = x["first_shop_after"].as_u64() {
+                    parts.push(format!("连续完成 {n} 场普通战后直接进入首店"))
+                }
+                parts.push("问号房落到事件不保证具体事件".into());
+            }
             "opening" => {
                 let opening = &x["opening"];
                 parts.push(format!("预览 {}", label(&opening["root"])));

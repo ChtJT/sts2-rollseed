@@ -144,10 +144,14 @@ def check_proxy():
             call(port, "/", host=HOST, origin="https://invalid.example", secret=key, status=403)
             call(port, "/", host="invalid.example", origin=SITE, secret=key, status=403)
             cfg["secret"] = key
-            for path in ["/", "/app.js", "/style.css", "/tower.svg", "/history.js", "/search.js", "/route.js", "/effects.js", "/spec.js", "/drill.js", "/editor.js", "/editor.css", "/api/catalog"]:
+            for name in ("ui.js", "ui.css", "map.js", "path.js", "map.css", "effects.js", "drill.js"):
+                call(port, "/" + name, host=HOST, origin=SITE, status=403)
+            for path in ["/", "/ui.js", "/ui.css", "/app.js", "/style.css", "/tower.svg", "/history.js", "/search.js", "/route.js", "/effects.js", "/spec.js", "/drill.js", "/editor.js", "/editor.css", "/map.css", "/path.js", "/map.js", "/api/catalog"]:
                 raw = call(port, path, **cfg)
                 assert key.encode() not in raw
                 assert gzip.decompress(call(port, path, encoding="gzip", **cfg)) == raw
+                if path in ("/ui.js", "/ui.css"):
+                    assert call(port, path, encoding="gzip;q=0, br", **cfg) == raw
             assert json.loads(call(port, "/api/catalog", **cfg))["service"]["capacity"] == 104
             q = dict(seed=MERCHANT["start"], party=MERCHANT["party"])
             result = json.loads(call(port, "/api/inspect", q, **cfg))

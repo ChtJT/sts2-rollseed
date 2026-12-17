@@ -116,12 +116,22 @@ impl TryFrom<QueryFields> for Request {
 impl Request {
     #[inline]
     fn matches(&self, r: &Run<'_>) -> bool {
-        self.filter.matches(r) && self.spec.as_ref().is_none_or(|s| s.matches(r))
+        self.route_error().is_none()
+            && self.filter.matches(r)
+            && self.spec.as_ref().is_none_or(|s| s.matches(r))
+    }
+    fn route_error(&self) -> Option<&'static str> {
+        self.spec.as_ref().and_then(|s| s.route_error())
+    }
+    fn has_route(&self) -> bool {
+        self.spec.as_ref().is_some_and(|s| s.has_route())
     }
 }
 
 #[derive(Serialize, Debug)]
 pub struct Progress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'static str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub simulation: bool,
     pub version: crate::catalog::Version,
@@ -198,6 +208,7 @@ pub struct Scan {
     scanned: usize,
     found: usize,
     cached: usize,
+    checkpoint: (usize, usize),
     last: u128,
     slice_size: usize,
     results: Vec<Value>,
@@ -224,7 +235,7 @@ impl Scan {
         }
         q.filter.prioritize(q.party.version);
         let base = Counter::parse(&q.start)?;
-        let (forecast, bottlenecks) = q.spec.as_ref().map_or_else(
+        let (forecast, bottlenecks) = q.spec.as_ref().filter(|s| !s.has_route()).map_or_else(
             || (None, vec![]),
             |s| {
                 let (value, hints) = s.forecast();
@@ -246,6 +257,7 @@ impl Scan {
             scanned: 0,
             found: 0,
             cached: 0,
+            checkpoint: (0, 0),
             last: 0,
             slice_size,
             results: Vec::new(),
@@ -279,10 +291,7 @@ impl Scan {
     }
 
     fn snapshot(q: &Request, groups: &[Rule], run: &Run<'_>) -> Value {
-        let selected = q.spec.as_ref().map(|s| {
-            s.best(run.code(), !q.compact)
-                .expect("projection checked before rendering")
-        });
+        let selected = q.spec.as_ref().map(|s| s.confirmed(run.code(), q.compact));
         let scene;
         let run = if let (Some(s), Some(m)) = (&q.spec, &selected) {
             scene = Run::new(run.code(), s.party(m.index));
@@ -302,6 +311,13 @@ impl Scan {
             run.summary()
         };
         if let Some(m) = selected {
+            if !q.compact
+                && let Some(path) = m.route()
+            {
+                result["route"] = path
+                    .inspect(run.code(), run.party)
+                    .expect("validated connected path");
+            }
             m.annotate(&mut result, q.compact);
         }
         result
@@ -341,6 +357,18 @@ impl Scan {
 
     fn report(&mut self, stop: Option<&'static str>) -> Progress {
         self.last = self.timer.elapsed().as_millis();
+        // A route computation that hit its finite work limit has no truth
+        // value. Never publish the unconfirmed suffix or advance past it.
+        let error = self.request.route_error();
+        let stop = if error.is_some() {
+            (self.scanned, self.found) = self.checkpoint;
+            self.cached = self.cached.min(self.found);
+            self.results.clear();
+            Some("route_limit")
+        } else {
+            self.checkpoint = (self.scanned, self.found);
+            stop
+        };
         let done = stop.is_some();
         let final_window = self.window.as_ref().filter(|_| done);
         let ranked = self.request.spec.as_ref().is_some_and(|p| p.ranked());
@@ -362,6 +390,7 @@ impl Scan {
                 .collect()
         });
         Progress {
+            error,
             version: self.request.party.version,
             start: self.start.clone(),
             next: self.base.string(self.scanned),
@@ -372,11 +401,15 @@ impl Scan {
             results: std::mem::take(&mut self.results),
             ranking,
             done,
-            stop_reason: self.window.as_ref().and(stop),
+            stop_reason: if error.is_some() {
+                stop
+            } else {
+                self.window.as_ref().and(stop)
+            },
             estimated_seeds: self
                 .window
                 .as_ref()
-                .filter(|_| done || self.scanned == 0)
+                .filter(|_| !self.request.has_route() && (done || self.scanned == 0))
                 .map(|w| w.estimated)
                 .or_else(|| {
                     self.forecast
@@ -384,7 +417,7 @@ impl Scan {
                 }),
             bottlenecks: std::mem::take(&mut self.bottlenecks),
             cpu_ms: final_window.map(|w| w.used.as_millis()),
-            tier_hint: final_window.map(|w| {
+            tier_hint: final_window.filter(|_| !self.request.has_route()).map(|w| {
                 if self.found == self.cached
                     && self.scanned > 0
                     && self.last * u128::from(w.estimated) > self.scanned as u128 * AUTO_MS as u128
@@ -422,6 +455,7 @@ impl Scan {
         } else {
             self.slice_size
         };
+        let chunk = if q.has_route() { chunk.min(128) } else { chunk };
         let mut end = q.budget.min(self.scanned + chunk);
         let metered = self.window.is_some();
         let mut used = Duration::ZERO;
@@ -584,7 +618,8 @@ impl Scan {
         } else {
             120
         };
-        if stop.is_some()
+        if q.route_error().is_some()
+            || stop.is_some()
             || self.timer.elapsed().as_millis() - self.last >= interval
             || self.results.len() >= 10
         {
@@ -687,7 +722,11 @@ impl Scan {
         let q = &self.request;
         let count = (q.budget - from)
             .min(block.remaining())
-            .min(crate::gpu::MAX_SEEDS);
+            .min(if q.has_route() {
+                4096
+            } else {
+                crate::gpu::MAX_SEEDS
+            });
         // A failure before this point never commits a partial or stale mask.
         let words = device.candidates(block, count)?;
         for (word, mut bits) in words.into_iter().enumerate() {
@@ -705,6 +744,9 @@ impl Scan {
                     }
                 }
             }
+        }
+        if q.route_error().is_some() {
+            return Ok(Some(self.report(Some("route_limit"))));
         }
         self.scanned += count;
         if self.scanned == q.budget {
@@ -794,6 +836,9 @@ impl DetailedInspection {
     pub fn inspect_for_simulation(&self, simulation: bool) -> Result<Value, String> {
         let code = self.normalized_seed(simulation)?;
         let choice = self.spec.as_ref().and_then(|p| p.best(&code, true));
+        if let Some(e) = self.spec.as_ref().and_then(|s| s.route_error()) {
+            return Err(e.into());
+        }
         let p = match (&self.spec, &choice) {
             (Some(s), Some(m)) => s.party(m.index),
             _ => &self.party,
@@ -807,7 +852,8 @@ impl DetailedInspection {
         } else {
             run.summary()
         };
-        if let Some(route) = &self.route {
+        let witness = choice.as_ref().and_then(|m| m.route());
+        if let Some(route) = self.route.as_ref().or(witness.as_ref()) {
             result["route"] = route.inspect(&code, p)?;
         }
         if self.spec.is_some() {

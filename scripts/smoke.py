@@ -79,8 +79,12 @@ def smoke(url):
         except urllib.error.HTTPError as err:
             assert err.code == status and json.load(err)["error"]
 
-    for endpoint in ["/", "/style.css", "/app.js", "/history.js", "/search.js", "/route.js", "/spec.js", "/editor.js", "/editor.css", "/tower.svg"]:
+    for endpoint in ["/", "/style.css", "/app.js", "/history.js", "/search.js", "/route.js", "/spec.js", "/editor.js", "/editor.css", "/map.css", "/path.js", "/map.js", "/effects.js", "/drill.js", "/tower.svg"]:
         assert len(call(endpoint)) > 500
+    scripts = "history effects path spec map drill editor search route app".split()
+    styles = "style editor map".split()
+    assert call("/ui.js") == b"\n;\n".join(call("/" + n + ".js") for n in scripts)
+    assert call("/ui.css") == b"\n".join(call("/" + n + ".css") for n in styles)
     catalog = json.loads(call("/api/catalog"))
     detected = cli("detect")["detected"]
     assert catalog["detected"] == detected

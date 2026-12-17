@@ -57,6 +57,7 @@ const KINDS = {
   shoppotion: { label: '首店药水', personal: true, market: 'potions', max: () => 3, unit: '栏' },
   shop: { label: '商店第 3 栏遗物', personal: true, max: r => bagLength('Shop', r), unit: '位（序列）' },
   relic: { label: '遗物袋顺序', personal: true, tier: true, max: r => bagLength(r.tier, r), unit: '位' },
+  path: {label:'连通路线',max:()=>1},
   map: { label: '第一幕地图', max: () => 1 },
   boss: { label: '首领', act: true, max: () => 1 },
   ancient: { label: '先古之民', act: true, max: () => 1 },
@@ -243,6 +244,7 @@ function merchantChoices(rule, bound) {
 
 // 返回 [{label, items:[id]}]
 function choiceGroups(rule, bound) {
+  if(rule.kind==='path')return !bound&&cat.route_maps?[{label:'连通路线',items:['Route']}]:[];
   if (rule.kind==='outcome') {
     const action=SpireSpec.actions[rule.source];
     if (!action || S.version!=='0.115.0') return [];
@@ -301,6 +303,7 @@ function choiceGroups(rule, bound) {
 const choices = (rule, bound) => choiceGroups(rule, bound).flatMap(g => g.items);
 // 该版本是否有这类条件的数据（任一幕有候选即可）。
 function kindAvailable(kind, rule, bound) {
+  if(kind==='path')return !bound&&!!cat.route_maps;
   if (kind==='outcome') return !bound && SpireDrill.enabled();
   if (kind === 'eventstatic') return kindSupported(kind) && !!cat.data.event_rules;
   if (KINDS[kind].market) return !!cat.data.merchant;
@@ -343,6 +346,11 @@ function issues(root) {
       return;
     }
     const k = KINDS[n.kind];
+    if(n.kind==='path'){
+      if(!kindAvailable(n.kind,n,bound))add(n,'连通路线仅用于 v0.115.0 的全队条件。');
+      else try{SpirePath.validate(n.route,partyBody());}catch(e){add(n,e.message);}
+      return;
+    }
     if (bound && !k.personal) { add(n, '“同一人满足”组内只能放个人条件。'); return; }
     if (n.kind === 'eventstatic' && !kindAvailable(n.kind,n,bound)) {
       add(n, '当前版本没有事件前提数据。请切换版本，或手动改查原始事件队列。');
@@ -394,6 +402,7 @@ function whoText(r, bound, party = S.party) {
   return r.who === 0 ? '任一玩家' : r.who === -1 ? '每位玩家' : seatName(r.who - 1, party);
 }
 function describe(n, bound = false, party = S.party) {
+  if(n.kind==='path')return SpirePath.describe(n.route);
   if (GROUPS[n.kind]) {
     if (n.kind === 'players') return `至少 ${n.min} 人各自同时满足以下 ${n.children.length} 项`;
     if (n.kind === 'not') return '以下条件不成立';
@@ -720,6 +729,8 @@ function renderLeaf(n, parent, bound) {
     const wasEvent = ['event','eventstatic'].includes(n.kind);
     if (patch.kind && patch.kind!==n.kind) {
       if (!(wasEvent && ['event','eventstatic'].includes(patch.kind))) delete n.values;
+      delete n.route;
+      if(patch.kind==='path') n.route=SpirePath.defaults(1);
       delete n.source;delete n.take;delete n.distinct;delete n.sources;delete n.colorless;
       if (patch.kind==='outcome') {n.mode='bonus';n.source='WhisperingHollow.GOLD';}
     }
@@ -746,7 +757,7 @@ function renderLeaf(n, parent, bound) {
       [1, 2, 3].map(a => { const ok = a === n.act || choices({ ...n, act: a, from:1 }, bound).length > 0; return h('option', { value: String(a), disabled: !ok, text: `第 ${a} 幕` + (ok ? '' : '（无数据）') }); })) : null,
     k.tier ? h('select', { class: 'tier', 'aria-label': '稀有度', value: n.tier, onchange: e => set({ tier: e.target.value }, true) },
       ['Common', 'Uncommon', 'Rare'].map(t => h('option', { value: t, text: TIER[t] }))) : null,
-    h('button', { class: 'value' + (choices(n, bound).includes(n.value) ? '' : ' bad'), title:n.deep||n.order?'请先移除下钻或相对顺序再更改目标':'选择目标', disabled:!!(n.deep||n.order), onclick: () => n.values?SpireEditor.multiPicker(n,bound,'all'):openPicker(n, bound) },
+    n.kind==='path'?null:h('button', { class: 'value' + (choices(n, bound).includes(n.value) ? '' : ' bad'), title:n.deep||n.order?'请先移除下钻或相对顺序再更改目标':'选择目标', disabled:!!(n.deep||n.order), onclick: () => n.values?SpireEditor.multiPicker(n,bound,'all'):openPicker(n, bound) },
       h('span', { text: n.values ? SpireSpec.flat(n).length+' 个目标' : name(n.value) }), h('i', { 'aria-hidden': 'true', text: '▾' })),
     max > 1 && !n.order ? h('span', { class: 'range' }, '第',
       h('input', { type: 'number', min: 1, max, value: n.from, 'aria-label': '起始位置', inputmode: 'numeric', onchange: e => { n.from = clamp(int(e.target.value, 1), 1, max); if (n.to < n.from) n.to = n.from; changed(); } }),
@@ -764,11 +775,11 @@ function renderLeaf(n, parent, bound) {
         onchange: e => { n.max_price = e.target.value ? clamp(int(e.target.value, 1), 1, 999) : null; changed(); } }), '金币'),
       n.kind === 'shopcard' ? h('label', {}, h('input', { type: 'checkbox', checked: !!n.on_sale,
         onchange: e => { n.on_sale = e.target.checked; changed(); } }), '只看打折卡') : null) : null,
-    SpireEditor.targetControls(n,bound),
+    n.kind==='path'?SpireMap.controls(n):SpireEditor.targetControls(n,bound),
     h('p', { class: 'desc', text: describe(n, bound) }),
     !err && ['event','eventstatic'].includes(n.kind) ? h('p', { class: 'event-hint', text:
       [eventHint(n, seats, cat.data.event_rules,candidateScope(n).ancient), n.kind === 'eventstatic' ? '按区域、幕数、人数和先古筛选。进房时仍会检查队伍状态。' : '按原始顺序计数，包含可能被跳过的事件。'].filter(Boolean).join(' · ') }) : null,
-    SpireEditor.extras(n,bound),
+    n.kind==='path'?null:SpireEditor.extras(n,bound),
     err ? h('p', { class: 'err', text: err }) : null);
 }
 function openPicker(n, bound) {
@@ -1458,7 +1469,8 @@ let lastTab = 'overview';
 const expanded = new WeakMap();
 async function openDetail(r, ctx, initialTab) {
   const title = `种子 ${r.seed}`;
-  if ((!r.compact && (!SpireDrill.enabled()||r.players?.[0]?.effects)) || expanded.has(r)) return modal(title, detailView(expanded.get(r) || r, ctx, initialTab), true);
+  const needsMap = !r.route && r.explain?.witnesses?.some(w=>w.result?.kind==='path');
+  if ((!r.compact && !needsMap && (!SpireDrill.enabled()||r.players?.[0]?.effects)) || expanded.has(r)) return modal(title, detailView(expanded.get(r) || r, ctx, initialTab), true);
   const pending = h('div', { class: 'empty', text: '正在读取完整奖励和路线…' });
   const dialog = modal(title, pending, true);
   const request = new AbortController();
@@ -1516,10 +1528,19 @@ function describeFilter(n,bound,party) {
 function routeSummary(r,ctx) {
   if(ctx.advanced && ctx.spec && typeof SpireDrill!=='undefined') {
     const lines=[];
-    walk(SpireSpec.restore(ctx.spec).tree,n=>{
-      const s=SpireDrill.summary(n);
-      if(s) lines.push((n.mode==='bonus'?'加分 · ':'')+(n.kind==='outcome'?s:name(n.value)+' · '+s));
-    });
+    function collect(n,prefix=''){
+      if(n.mode==='bonus')prefix+='加分 · ';
+      if(n.kind==='not')prefix+='排除 · ';
+      if(n.kind==='any')prefix+='可选 · ';
+      if(n.kind==='path')lines.push(prefix+SpirePath.describe(n.route));
+      else {
+        const s=SpireDrill.summary(n);
+        if(s)lines.push(prefix+(n.kind==='outcome'?s:name(n.value)+' · '+s));
+      }
+      n.children?.forEach(c=>collect(c,prefix));
+      if(n.drill)collect(n.drill,prefix);
+    }
+    collect(SpireSpec.restore(ctx.spec).tree);
     if(lines.length) return '查询条件 · '+lines.slice(0,2).join(' / ')+(lines.length>2?' …':'')+'。展开「怎么走」核对实际命中与前提。';
   }
   return ctx.bonusOnly?'':routes.summary(r,ctx.tree,ctx.party,{name,eventHint,runRules});
@@ -1551,10 +1572,11 @@ function detailView(r, ctx, initialTab) {
   const ver = party.version || S.version;
   const foreign = ver !== S.version;
   const match = highlights(ctx.bonusOnly?null:tree, r);
-  let guide;
+  let guide,atlas;
   const tabs = [
     ['overview', '概览', () => overviewTab(r, match)],
     ...(foreign ? [] : [['route', '怎么走', () => guide??=routeTab(routePlan(r,ctx))]]),
+    ...(!foreign&&cat.route_maps?[['atlas','路线图',()=>atlas??=SpireMap.panel(r,ctx)]]:[]),
     ...(r.players.every(p=>p.effects)?[['effects','下钻',()=>SpireDrill.panel(r,ctx)]]:[]),
     ...(r.players.every(p => p.merchant) ? [['merchant', '首店库存', () => merchantView(r, match)]] : []),
     ...r.players.map((p, i) => [`p${i}`, `P${i + 1} ${name(p.hero)}`, () => playerTab(r, i, match)]),
@@ -1914,6 +1936,13 @@ function builtinPresets() {
       party: { players: ['Fool'], ascension: 3, picks: ['large_capsule'] },
       tree: group('all', [leaf('capsule', 'PrayerWheel'), leaf('gold', '12')])
     }] : []),
+    ...(cat.route_maps ? [{
+      name:'前 10 层双精英与商店', seed:'000000000002', builtin:true,
+      note:'沿同一条路先到商店再遇精英，还要有一个问号开出事件。示例种子 000000000002',
+      party:{ players:['Ironclad'], ascension:1, picks:[''] },
+      tree:group('all',[leaf('path','Route',{route:{floor:{basis:'total',from:1,to:10},
+        counts:{elite:{min:2},shop:{min:1}},unknown:{resolve:'Event'},order:['Shop','Elite']}})])
+    }] : []),
     ...(cat.data.merchant ? [{
       name: '铁甲首店打折坚毅', note: '首战后进店，坚毅不超过 25 金币。示例种子 ' + EXAMPLE, builtin: true,
       party: { players: ['Ironclad', 'Silent', 'Silent'], ascension: 0, picks: ['', '', ''] },
@@ -1930,9 +1959,11 @@ function builtinPresets() {
       tree: group('all', [group('players', [leaf('opening', 'silken_tress')], 2), group('not', [leaf('boss', hiveBoss, { act: 2 })])]) }
   ].map(p => ({ ...p, version: S.version }));
 }
-async function runExample() {
-  if (!await applyPreset(builtinPresets()[0], true)) return;
-  S.code = EXAMPLE; $('#code').value = EXAMPLE; saveDraft();
+async function runExample(p) {
+  const selected=p?.builtin?p:builtinPresets()[0];
+  if (!await applyPreset(selected, true)) return;
+  closeModal();
+  S.code = selected.seed||EXAMPLE; $('#code').value = S.code; saveDraft();
   setPage('inspect'); inspect();
 }
 async function applyPreset(p, quiet) {
@@ -1960,6 +1991,7 @@ function openPresets() {
       h('small', { text: [p.party.players.map(name).join(' · '), `进阶 ${p.party.ascension}`, `${countNodes(p.tree)} 项条件`, p.note, (p.version || LEGACY_VERSION) !== S.version ? '载入时会切换版本' : ''].filter(Boolean).join(' · ') })),
     h('div', { class: 'row' },
       h('button', { text: '载入', onclick: () => applyPreset(p) }),
+      p.builtin && p.seed ? h('button', {text:'分析示例',onclick:()=>runExample(p)}) : null,
       p.builtin ? null : h('button', { class: 'icon ghost', 'aria-label': '删除预设', title: '删除', text: '×', onclick: () => {
         const list = store.get('presets', []); list.splice(i, 1); store.set('presets', list); openPresets(); toast('已删除预设');
       } })));
@@ -2029,7 +2061,8 @@ function notes() {
     '事件候选按区域、幕数、人数和先古筛选。原始队列保留全部位置。进房时的金币、生命等仍会改变顺序。' :
     '仅展示原始抽取顺序，不保证对应第几个问号房间。';
   const pool = cat.seed_cache ? [['种子池','留空起点可复用相同条件下的命中。选择「换一批新扫」会从随机起点直接扫描。搜索命中的种子号可供相同查询复用，单种分析不加入种子池。']] : [];
-  return [['规则版本', `${versionText(S.version)}。不同版本的结果不能互相套用。`], ['开局与奖励', details], ['商店', shop], ['事件队列',events], ...pool, ...NOTES];
+  const maps = cat.route_maps ? [['路线图','每幕先古计第 1 层，列号从左到右为 0–6。路线条件须在同一条相连路径上成立。问号可以预测房型，具体事件还要核对全队状态。黄金罗盘和佛珠手链按所填条件计算。']] : [];
+  return [['规则版本', `${versionText(S.version)}。不同版本的结果不能互相套用。`], ['开局与奖励', details], ['商店', shop], ['事件队列',events], ...maps, ...pool, ...NOTES];
 }
 async function fetchCatalog(version) {
   const res = await fetch(version ? `/api/catalog?version=${encodeURIComponent(version)}` : '/api/catalog');

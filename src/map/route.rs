@@ -149,7 +149,7 @@ impl RouteRequest {
             .juzu_from
             .is_some_and(|tf| !(1..=MAX_FLOOR).contains(&tf))
         {
-            return Err("念珠生效总层需在 1–51 之间。".into());
+            return Err("佛珠手链生效总层需在 1–51 之间。".into());
         }
         if self.path.len() > 3
             || self.path.iter().any(|s| {
@@ -192,11 +192,28 @@ impl RouteRequest {
         }
         Ok((walk, steps))
     }
-    pub fn inspect(&self, code: &str, party: &Party) -> Result<Value, String> {
+    fn simulate(
+        &self,
+        code: &str,
+        party: &Party,
+    ) -> Result<([ActMap; 3], Walk, Vec<Step>), String> {
         self.validate()?;
+        let floors = super::selector::lengths(party, self.golden)
+            .into_iter()
+            .sum::<u8>();
+        if self.juzu_from.is_some_and(|f| f > floors) {
+            return Err(format!("这支队伍全程最多 {floors} 层。"));
+        }
         let seed = hash(&normalize(code)?);
         let maps = super::generate(code, party, self.golden)?;
         let (walk, steps) = self.replay(seed, &maps)?;
+        Ok((maps, walk, steps))
+    }
+    pub(crate) fn steps(&self, code: &str, party: &Party) -> Result<Vec<Step>, String> {
+        Ok(self.simulate(code, party)?.2)
+    }
+    pub fn inspect(&self, code: &str, party: &Party) -> Result<Value, String> {
+        let (maps, walk, steps) = self.simulate(code, party)?;
         let mut next = Vec::new();
         if let Some(s) = steps.last() {
             let map = &maps[usize::from(s.act) - 1];
@@ -211,6 +228,10 @@ impl RouteRequest {
             let map = &maps[self.path.len()];
             next.push(walk.clone().enter(map, &map.points[0], self));
         }
-        Ok(json!({"request":self,"maps":maps,"steps":steps,"next":next}))
+        // The browser replays alternative connected prefixes locally without
+        // a round trip per node. The sequence never depends on player data.
+        let mut dice = Dice::stream(hash(&normalize(code)?), "unknown_map_point");
+        let rolls: Vec<_> = (0..MAX_FLOOR).map(|_| unit(dice.draw()) as f32).collect();
+        Ok(json!({"request":self,"maps":maps,"steps":steps,"next":next,"rolls":rolls}))
     }
 }

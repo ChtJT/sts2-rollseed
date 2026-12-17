@@ -291,3 +291,105 @@ fn history_matters_even_when_the_last_unknown_is_the_same() {
     assert_eq!(replay("APXP1LC210", "322", Some(3)).room, Room::Event);
     assert_eq!(replay("APXP1LC210", "322", Some(4)).room, Room::Monster);
 }
+
+// Oracle without pruning or state merging. Count actual rooms and original
+// question marks independently, including seeds with incompatible forks.
+#[test]
+fn connected_predicates_match_all_prefixes() {
+    use Room::*;
+    fn enumerate(
+        map: &ActMap,
+        row: u8,
+        x: u8,
+        mut walk: route::Walk,
+        flags: &RouteRequest,
+        steps: &mut Vec<Step>,
+        out: &mut Vec<Vec<Step>>,
+    ) {
+        let point = map.spot(row, x).unwrap();
+        steps.push(walk.enter(map, point, flags));
+        if row == 9 {
+            out.push(steps.clone());
+        } else {
+            for &to in &point.3 {
+                enumerate(map, row + 1, to, walk.clone(), flags, steps, out);
+            }
+        }
+        steps.pop();
+    }
+    let mut disjoint = 0;
+    let mut total = 0;
+    for i in 0..48 {
+        let code = format!("BRANCH{i:03}");
+        let players = if i % 2 == 0 {
+            json!(["Ironclad"])
+        } else {
+            json!(["Silent", "Silent"])
+        };
+        let p: crate::catalog::Party = serde_json::from_value(
+            json!({"version":"0.115.0","players":players,"ascension":(i/2)%11}),
+        )
+        .unwrap();
+        let flags = RouteRequest {
+            juzu_from: (i % 5 == 0).then_some(4),
+            ..Default::default()
+        };
+        let seed = hash(&code);
+        let map = ActMap::new(seed, 1, p.multi(), p.ascension, false);
+        let mut paths = vec![];
+        enumerate(
+            &map,
+            0,
+            3,
+            route::Walk::new(seed),
+            &flags,
+            &mut vec![],
+            &mut paths,
+        );
+        assert!(!paths.is_empty());
+        total += paths.len();
+        let count = |steps: &[Step], kind| {
+            steps
+                .iter()
+                .filter(|s| match kind {
+                    Unknown => s.point == Unknown,
+                    _ => s.room == kind && s.point != Ancient,
+                })
+                .count()
+        };
+        let have = |kind| paths.iter().map(|path| count(path, kind)).max().unwrap();
+        let most_elites = have(Elite);
+        let most_shops = have(Shop);
+        let both =
+            |steps: &[Step]| count(steps, Elite) == most_elites && count(steps, Shop) == most_shops;
+        if !paths.iter().any(|steps| both(steps)) {
+            disjoint += 1
+        }
+        for (test,mut raw) in [
+            json!({"counts":{"shop":{"min":most_shops,"max":most_shops},"elite":{"min":most_elites,"max":most_elites}}}),
+            json!({"order":["Shop","Elite"],"counts":{"elite":{"min":2}},"unknown":{"resolve":"Event"}}),
+            json!({"counts":{"unknown":{"max":2},"event":{"max":0},"monster":{"min":3}}}),
+            json!({"order":["Unknown","Monster","Treasure"],"prefix":[format!("3{}",paths[0][1].col)]}),
+            json!({"unknown":{"resolve":"Shop"}}),
+        ].into_iter().enumerate() {
+            raw["floor"]=json!({"to":10});
+            raw["juzu_from"]=json!(flags.juzu_from);
+            let oracle=paths.iter().find(|s|match test {
+                0=>both(s),
+                1=>count(s,Elite)>=2 && count(s,Event)>=1 && s.iter().position(|t|t.room==Shop).is_some_and(|k|s[k+1..].iter().any(|t|t.room==Elite)),
+                2=>count(s,Unknown)<=2 && count(s,Event)==0 && count(s,Monster)>=3,
+                3=>s[1].col==paths[0][1].col && (1..9).any(|k| s[k].room==Monster && count(&s[..k],Unknown)>0 && count(&s[k+1..],Treasure)>0),
+                _=>s.iter().any(|t|t.point==Unknown&&t.room==Shop),
+            }).map(|items|items.iter().map(|s|char::from(b'0'+s.col)).collect::<String>());
+            let criterion=selector::Criterion::parse(&raw,&p).unwrap();
+            if oracle.is_some() {criterion.feasible(&p).unwrap();}
+            let actual=criterion.find(&code,&p).unwrap().map(|r|r.path[0].clone());
+            assert_eq!(actual,oracle,"{code} {raw}");
+        }
+    }
+    assert!(
+        disjoint > 0,
+        "test corpus must contain incompatible branches"
+    );
+    eprintln!("Checked {total} connected prefixes, {disjoint} seeds with incompatible maxima");
+}

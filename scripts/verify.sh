@@ -14,6 +14,8 @@ if command -v node >/dev/null 2>&1; then
     node --check web/effects.js
     node --check web/spec.js
     node --check web/drill.js
+    node --check web/path.js
+    node --check web/map.js
     node --check web/editor.js
     node --check web/search.js
     node --check web/route.js
@@ -22,6 +24,7 @@ if command -v node >/dev/null 2>&1; then
     node tests/task.cjs
     node tests/spec.cjs
     node tests/phase-b.cjs
+    node tests/phase-c.cjs
     node tests/matches.cjs
     node tests/history.cjs
 fi

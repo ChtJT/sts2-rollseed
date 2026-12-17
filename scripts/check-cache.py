@@ -206,10 +206,40 @@ def programs(mb):
         reject(port, dict(q, spec=dict(spec, root=big)))
         assert inspect(port, iq, "hit") == original
 
+        paths = json.loads(example.with_name("phase-c.json").read_text(encoding="utf-8"))
+        rows = search(port, paths, "direct", True)
+        assert hits(rows) == ["000000000002", "00000000000A"]
+        assert all("route" not in item and item["compact"] for row in rows for item in row["results"])
+        cached = search(port, dict(paths, start=""), "leader")[0]
+        assert cached["cached"] == 2 and cached["scanned"] == 0
+        assert sorted(hits([cached])) == hits(rows)
+        for patch in (dict(prefix=["34"]), dict(golden=True), dict(floor=dict(to=11)), dict(juzu_from=3)):
+            changed = deepcopy(paths)
+            changed["spec"]["root"]["children"][0].update(patch)
+            assert not search(port, dict(changed, start="", budget=1))[0].get("cached")
+        matched = dict(seed=hits(rows)[0], spec=paths["spec"])
+        route = inspect(port, matched, "miss")["route"]
+        assert route["request"]["path"] == ["3455545545"]
+        assert inspect(port, matched, "hit")["route"] == route
+
+        basic = dict(seed="MAP14", party=dict(version="0.115.0", players=["Ironclad"], ascension=0))
+        branch = dict(basic, route=dict(path=["3333"]))
+        assert "route" not in inspect(port, basic, "miss")
+        assert inspect(port, branch, "miss")["route"]["steps"][-1]["room"] == "Shop"
+        other = inspect(port, dict(basic, route=dict(path=["3323"])), "miss")
+        assert other["route"]["steps"][-1]["room"] == "Event"
+        for patch in (dict(golden=True), dict(juzu_from=3)):
+            changed = dict(branch, route=dict(branch["route"], **patch))
+            assert inspect(port, changed, "miss")["route"]["request"][next(iter(patch))] == next(iter(patch.values()))
+        assert inspect(port, branch, "hit")["route"]["steps"][-1]["room"] == "Shop"
+        for invalid in (dict(path=["31", "3"]), dict(path=["322X"]), dict(juzu_from=51), dict(unknown=2)):
+            reject(port, dict(basic, route=invalid), "/api/inspect")
+        reject(port, dict(branch, party=dict(basic["party"], version="0.113.1")), "/api/inspect")
+
     with service("--cache-mb", "0") as (port, _):
         assert search(port, q, "direct")[-1]["results"] == [hit]
         assert inspect(port, iq, None) == original
-    print(json.dumps(dict(test="spec/compact/ranking/cache/limits", passed=True)))
+    print(json.dumps(dict(test="spec/compact/ranking/routes/cache/limits", passed=True)))
 
 
 def persistence():
@@ -309,6 +339,59 @@ def flights(rooms, threads, mb):
                               p95_ms=round(sorted(latency)[(rooms*95-1)//100],3),peak_mib=round(metrics(proc)[1],2))))
 
 
+def path_load(rooms, threads):
+    """Bounded, distinct starts. Measure cold CPU without testing a live endpoint."""
+    from copy import deepcopy
+    example = Path(__file__).resolve().parents[1] / "examples" / "phase-c.json"
+    base = json.loads(example.read_text(encoding="utf-8"))
+    spec = base["spec"]
+    spec["party"]["players"] = ["Ironclad", "Silent", "Silent", "Fool"]
+    spec["scenarios"] = [{"picks": [""] * 4}]
+    early = spec["root"]
+    later = dict(card="path", act=3, order=["Elite", "Shop", "RestSite"],
+                 unknown=dict(resolve="Shop"), counts=dict(unknown=dict(min=2)))
+    rare = dict(card="path", act=3, unknown=dict(resolve="Treasure", min=3),
+                order=["Elite", "Unknown", "Shop", "Elite", "RestSite"])
+    for mode, condition, budget in [("first10", early, 250), ("act3", later, 50), ("rare", rare, 100)]:
+        spec["root"] = condition
+        with service("--cache-mb", "0", "--threads", str(threads), "--capacity", str(rooms),
+                     "--slice-cpu-ms", "1000", "--slice-wall-ms", "20000") as (port, proc):
+            barrier = threading.Barrier(rooms + 1, timeout=15)
+            def run(i):
+                q = dict(deepcopy(base), start=f"{i:04d}00000000", budget=budget, limit=20, compact=True)
+                barrier.wait()
+                started = time.monotonic()
+                rows = search(port, q, "direct", compressed=True)
+                end = time.monotonic()
+                final = rows[-1]
+                assert final["start"] == q["start"] and not rows[0].get("cached")
+                assert not final.get("error"), (mode, i, final)
+                assert final["stop_reason"] in ("budget", "cpu_slice", "wall_slice", "limit")
+                assert all(r["compact"] and "route" not in r for row in rows for r in row["results"])
+                return started, end, final, hits(rows)
+            with concurrent.futures.ThreadPoolExecutor(rooms) as executor:
+                handles = [executor.submit(run, i) for i in range(rooms)]
+                before, _ = metrics(proc)
+                barrier.wait()
+                results = [f.result() for f in handles]
+            cpu, peak = metrics(proc)
+            wall = max(s[1] for s in results) - min(s[0] for s in results)
+            checked = sum(s[2]["scanned"] for s in results)
+            issued = [seed for s in results for seed in s[3]]
+            assert len(set(issued)) == len(issued)
+            latencies = sorted(s[1]-s[0] for s in results)
+            inflight = max(sum(a <= t < b for a,b,_,_ in results) for t,*_ in results)
+            print(json.dumps(dict(test="path-" + mode, rooms=rooms, inflight=inflight, threads=threads,
+                budget=budget, scanned=checked, found=len(issued), seconds=round(wall,4),
+                cpu=round(cpu-before,3), peak_mib=round(peak,2), p95=round(latencies[(rooms*95-1)//100],4),
+                rate=round(checked/wall), slices=sum(s[2]["stop_reason"].endswith("_slice") for s in results))))
+            for code in issued[:3]:
+                conn, response = open_stream(port, dict(seed=code, spec=spec), "/api/inspect")
+                with contextlib.closing(conn):
+                    hit = json.load(response)
+                    assert hit["matched"] and hit["route"]["steps"][-1]["act"] == (1 if mode == "first10" else 3)
+
+
 def cancellation(mb):
     with service("--cache-mb",str(mb),"--simulate-eight","--capacity","3",
                  "--threads","1","--slice-cpu-ms","2400") as (port,proc):
@@ -346,10 +429,14 @@ if __name__=="__main__":
     parser.add_argument("--rooms",type=int,default=8)
     parser.add_argument("--threads",type=int,default=1)
     parser.add_argument("--cache-mb",type=int,default=64)
+    parser.add_argument("--paths-only",action="store_true",help="Run bounded four-seat route scans with the cache disabled")
     args=parser.parse_args()
     if not __debug__ or not 1<=args.rooms<=128 or not 1<=args.cache_mb<=128:
         parser.error("Enable assertions. Choose 1–128 rooms and 1–128 MiB.")
     exe=str(args.program.resolve())
+    if args.paths_only:
+        path_load(args.rooms,args.threads)
+        raise SystemExit(0)
     functional(args.cache_mb)
     programs(args.cache_mb)
     persistence()

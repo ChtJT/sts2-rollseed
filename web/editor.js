@@ -7,11 +7,11 @@ const SpireEditor=(()=>{
   const buckets={all:'必须',any:'任一',none:'排除'};
   const labels={exact:'精确',gated:'有前提',stateful:'依赖路线',reserved:'未开放'};
   const stages=['涅奥开局','第一幕','第二幕','第三幕','跨幕与全局'];
-  const short={opening:'开局遗物',capsule:'扭蛋内容',card:'战斗卡牌',gold:'金币',potion:'战斗药水',
+  const short={path:'连通路线',opening:'开局遗物',capsule:'扭蛋内容',card:'战斗卡牌',gold:'金币',potion:'战斗药水',
     shopcard:'首店卡牌',shoprelic:'首店遗物',shoppotion:'首店药水',map:'地图',boss:'首领',
     ancient:'先古',eventstatic:'事件候选',event:'原始队列',elite:'精英',enemy:'普通战',chest:'宝箱',
     shop:'商店第 3 栏',relic:'遗物袋',outcome:'事件结果'};
-  const stepsFor=n=>['opening','capsule'].includes(n.kind)?0:['relic','shop'].includes(n.kind)?4:n.act||1;
+  const stepsFor=n=>n.kind==='path'?(n.route.act||4):['opening','capsule'].includes(n.kind)?0:['relic','shop'].includes(n.kind)?4:n.act||1;
   const number=i=>String(i+2).padStart(2,'0');
   const openSteps=new Set([0,1]);
   let view='timeline',active=null,focusStep=0;
@@ -32,6 +32,7 @@ const SpireEditor=(()=>{
       if (Object.hasOwn(GROUPS,n.kind)) return !n.drill && Array.isArray(n.children) &&
         n.children.length<=100 && n.children.every(c=>check(c,d+1));
       return Object.hasOwn(KINDS,n.kind) && !n.children && typeof n.value==='string' &&
+        (n.kind!=='path'||SpireMap.safe(n.route)) &&
         (!Object.hasOwn(n,'scope') || ['atLeast','same','cover'].includes(n.scope) && n.who===0) &&
         (n.kind!=='outcome' || typeof n.source==='string' && Object.hasOwn(V.actions,n.source) &&
           (!n.sources || Array.isArray(n.sources) && n.sources.length<=2 && n.sources.every(s=>typeof s==='string'))) &&
@@ -367,6 +368,7 @@ const SpireEditor=(()=>{
     const n=leaf(kind,'',{act:KINDS[kind].act?act:1});
     if (KINDS[kind].market) n.to=KINDS[kind].max();
     if (['card','potion','gold'].includes(kind)) n.to=3;
+    if(kind==='path')n.route=SpirePath.defaults(act===4?0:act);
     if (kind==='outcome') {n.source=source||'WhisperingHollow.GOLD';if(V.effects.stateful(n)) n.mode='bonus';}
     const list=choices(n,false);
     n.value=kind==='opening' && list.includes('silken_tress')?'silken_tress':list[0]||'';
@@ -402,17 +404,17 @@ const SpireEditor=(()=>{
     const event=cat.data.event_rules?'eventstatic':'event';
     return [
       ['opening','capsule'],
-      ['map','boss',event,'enemy','elite','card','potion','gold','shopcard','shoprelic','shoppotion','chest'],
-      ['ancient','boss',event,'enemy','elite','chest'],
-      ['ancient','boss',event,'enemy','elite','chest'],
-      ['shop','relic','outcome']
+      ['map','path','boss',event,'enemy','elite','card','potion','gold','shopcard','shoprelic','shoppotion','chest'],
+      ['ancient','path','boss',event,'enemy','elite','chest'],
+      ['ancient','path','boss',event,'enemy','elite','chest'],
+      ['path','shop','relic','outcome']
     ][i];
   }
   function card({n,parent,bound,path,bonus}) {
     const editing=active===n && !small.matches;
     const err=problems.get(n)||problems.get(n.drill);
     const sub=V.flat(n).map(name);
-    const label=n.values?valueSummary(n):sub[0]||'选择目标';
+    const label=n.kind==='path'?SpirePath.describe(n.route):n.values?valueSummary(n):sub[0]||'选择目标';
     const parts=[...path,whoText(n,bound),short[n.kind],n.order?'':rangeText(n)];
     if (n.max_price) parts.push('≤ '+n.max_price+' 金');
     if (n.on_sale) parts.push('打折');
@@ -433,12 +435,14 @@ const SpireEditor=(()=>{
   }
   function stage(label,i,items) {
     const chips=stageChoices(i).map(kind=>{
+      const existing=kind==='path'&&rows().find(x=>x.n.kind==='path');
+      if(existing&&cat.route_maps)return h('button',{class:'add-kind',dataset:{edit:'path'},text:'编辑同一路线',onclick:()=>{revealStep(stepsFor(existing.n));setActive(existing.n);}});
       const ok=kindAvailable(kind,leaf(kind,'',{act:i||1}),false);
       return h('button',{class:'add-kind',disabled:!ok,dataset:{add:kind},text:'＋ '+short[kind],
         title:ok?'添加'+KINDS[kind].label:'此版本无数据',onclick:()=>add(kind,i)});
     });
     const desc=['','区域、战斗、事件与首店','先古、首领与事件','先古、首领与事件','商店顺序与遗物袋'];
-    const reserved=['骨骰实领、变牌和选牌组','指定楼层、精英与首领奖励','先古三选一与牌组要求','先古三选一与牌组要求','可交易件数与跨房间经济'];
+    const reserved=['骨骰实领、变牌和选牌组',cat.route_maps?'精英与首领奖励':'指定楼层、精英与首领奖励','先古三选一与牌组要求','先古三选一与牌组要求','可交易件数与跨房间经济'];
     const section=h('details',{class:'stage',dataset:{stage:i},open:openSteps.has(i)},
       h('summary',{},h('b',{class:'step-index',text:number(i)}),h('strong',{text:label}),
         h('span',{class:'step-hint',text:items.length?items.length+' 张卡':desc[i]||'选项与扭蛋'}),
@@ -593,6 +597,6 @@ const SpireEditor=(()=>{
       if (S.tree) render();
     });
   }
-  return {safeDraft,validate,install,savedContext,canBonus,modeControl,seatControl,branchControl,toolbar,prune,
+  return {safeDraft,validate,install,revealStep,savedContext,canBonus,modeControl,seatControl,branchControl,toolbar,prune,
     valueSummary,multiPicker,targetControls,extras,rerank,sorted,drawRanking,scoreLine,difficulty,bind,render};
 })();

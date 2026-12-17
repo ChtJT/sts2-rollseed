@@ -16,6 +16,8 @@ if (Get-Command -Name node -ErrorAction SilentlyContinue) {
     Invoke-CheckedCommand "node" @("--check","web/app.js")
     Invoke-CheckedCommand "node" @("--check","web/effects.js")
     Invoke-CheckedCommand "node" @("--check","web/drill.js")
+    Invoke-CheckedCommand "node" @("--check","web/path.js")
+    Invoke-CheckedCommand "node" @("--check","web/map.js")
     Invoke-CheckedCommand "node" @("--check","web/spec.js")
     Invoke-CheckedCommand "node" @("--check","web/editor.js")
     Invoke-CheckedCommand "node" @("--check","web/search.js")
@@ -24,7 +26,8 @@ if (Get-Command -Name node -ErrorAction SilentlyContinue) {
     Invoke-CheckedCommand "node" @("tests/search.cjs")
     Invoke-CheckedCommand "node" @("tests/task.cjs")
     Invoke-CheckedCommand "node" @("tests/spec.cjs")
-    Invoke-CheckedCommand "node" @("tests/phase-b.cjs")
+    Invoke-CheckedCommand "node" @("tests/phase-b.cjs","target/release/spirelens.exe")
+    Invoke-CheckedCommand "node" @("tests/phase-c.cjs","target/release/spirelens.exe")
     Invoke-CheckedCommand "node" @("tests/matches.cjs")
     Invoke-CheckedCommand "node" @("tests/history.cjs")
 }
