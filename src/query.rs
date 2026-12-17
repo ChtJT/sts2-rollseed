@@ -2,6 +2,7 @@
 //! may match two different seats. A Players node binds its entire subtree.
 use crate::{catalog::*, engine::Run, merchant::Section};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -36,6 +37,35 @@ fn one() -> usize {
 }
 fn common() -> String {
     "Common".into()
+}
+
+/// A distinct target needs a distinct position. For items drawn without
+/// replacement the windows for the same ID must intersect. Earliest deadline
+/// first is an exact matching algorithm for contiguous integer intervals.
+fn check_slots<'a>(
+    rules: impl Iterator<Item = &'a Rule>,
+    unique: bool,
+    label: &str,
+) -> Result<(), String> {
+    let mut windows = BTreeMap::new();
+    for r in rules {
+        let span = windows.entry(r.value.as_str()).or_insert((r.from, r.to));
+        if unique {
+            span.0 = span.0.max(r.from);
+            span.1 = span.1.min(r.to);
+        }
+    }
+    let mut jobs: Vec<_> = windows.into_values().collect();
+    jobs.sort_unstable_by_key(|&(_, end)| end);
+    let mut occupied = BTreeSet::new();
+    for (start, end) in jobs {
+        if !(start..=end).any(|slot| occupied.insert(slot)) {
+            return Err(format!(
+                "{label}的位置条件互相冲突，请放宽范围或减少必选目标。"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -410,37 +440,72 @@ impl Rule {
         }
     }
 
+    /// Only walk through AND. Do not carry seat bindings into/out of
+    /// independent player groups or promote alternatives to requirements.
+    pub(crate) fn mandatory<'a>(&'a self, out: &mut Vec<&'a Self>) {
+        match self.kind {
+            All => self.children.iter().for_each(|child| child.mandatory(out)),
+            Players | Any | Not => (),
+            _ => out.push(self),
+        }
+    }
+
     // Reject obvious contradictions only in a positive conjunction. Never
     // collapse independent existential conditions into the same player.
     fn contradictions(&self, p: &Party, bound: bool) -> Result<(), String> {
-        use std::collections::BTreeSet;
+        let mut rules = Vec::new();
+        for child in &self.children {
+            child.mandatory(&mut rules);
+        }
+        let mut darv = false;
         for act in 1..=3 {
-            let bosses: BTreeSet<_> = self
-                .children
-                .iter()
-                .filter(|c| c.kind == Boss && c.act == act)
-                .map(|c| &c.value)
-                .collect();
-            if bosses.len() > if act == 3 && p.ascension == 10 { 2 } else { 1 } {
+            let targets = |kind| {
+                rules
+                    .iter()
+                    .filter(|c| c.kind == kind && c.act == act)
+                    .map(|c| c.value.as_str())
+                    .collect::<BTreeSet<_>>()
+            };
+            if targets(Boss).len() > if act == 3 && p.ascension == 10 { 2 } else { 1 } {
                 return Err(format!("第 {act} 幕无法同时出现这些首领。"));
+            }
+            let ancient = targets(Ancient);
+            if ancient.len() > 1 {
+                return Err(format!("第 {act} 幕只能出现一位先古。"));
+            }
+            if ancient.contains("Darv") && std::mem::replace(&mut darv, true) {
+                return Err("第二幕与第三幕不能同时出现 Darv。".into());
+            }
+            if targets(Chest).len() > p.players.len() {
+                return Err(format!("第 {act} 幕宝箱的不同遗物数不能超过队伍人数。"));
+            }
+            for kind in [Event, EventStatic, Enemy, Elite] {
+                check_slots(
+                    rules
+                        .iter()
+                        .copied()
+                        .filter(|r| r.kind == kind && r.act == act),
+                    matches!(kind, Event | EventStatic),
+                    "事件或遭遇",
+                )?;
             }
         }
         if !["Overgrowth", "Underdocks"].iter().any(|m| {
-            self.children
+            rules
                 .iter()
                 .filter(|c| c.kind == Map || c.act == 1)
                 .all(|c| c.in_region(p, m))
         }) {
-            return Err("第一幕区域、首领或遭遇条件互相冲突。".into());
+            return Err("第一幕区域、首领、事件或遭遇条件互相冲突。".into());
         }
         for i in 0..p.players.len() {
-            let mut wants: BTreeSet<&str> = self
-                .children
-                .iter()
-                .filter(|c| {
-                    c.kind == Opening
-                        && (bound || !p.multi() || c.who == -1 || c.who == i as i8 + 1)
-                })
+            // Unbound "any player" may refer to different people per leaf.
+            let seat = rules.iter().copied().filter(|c| {
+                c.personal() && (bound || !p.multi() || c.who == -1 || c.who == i as i8 + 1)
+            });
+            let mut wants: BTreeSet<&str> = seat
+                .clone()
+                .filter(|c| c.kind == Opening)
                 .map(|c| c.value.as_str())
                 .collect();
             if !bound && !p.pick(i).is_empty() {
@@ -461,6 +526,52 @@ impl Rule {
                     .any(|bad| wants.iter().any(|v| !positive_allowed(v, bad, p.multi())))
             {
                 return Err("同一玩家的开局选项互斥，或超过两个正面和一个诅咒选项。".into());
+            }
+            let sale = seat
+                .clone()
+                .filter(|c| c.on_sale)
+                .map(|c| &c.value)
+                .collect::<BTreeSet<_>>();
+            if sale.len() > 1 {
+                return Err("同一玩家的首店只能有一张打折卡。".into());
+            }
+            for kind in [ShopRelic, ShopCard, ShopPotion, Shop, Gold] {
+                check_slots(
+                    seat.clone().filter(|c| c.kind == kind),
+                    kind != Gold,
+                    "同一玩家的商店或金币",
+                )?;
+            }
+            for tier in TIERS {
+                check_slots(
+                    seat.clone().filter(|c| c.kind == Relic && c.tier == tier),
+                    true,
+                    "同一玩家的遗物袋",
+                )?;
+            }
+            for pos in 1..=3 {
+                let drops = seat
+                    .clone()
+                    .filter(|c| c.kind == Potion && c.from == pos && c.to == pos)
+                    .map(|r| r.value.as_str())
+                    .collect::<BTreeSet<_>>();
+                if (drops.contains("no") && drops.len() > 1)
+                    || drops.len() > 1 + usize::from(drops.contains("yes"))
+                {
+                    return Err("同一场战斗的药水掉落条件互相冲突。".into());
+                }
+            }
+            for special in seat.clone().filter(|r| r.kind == ShopRelic && r.from == 3) {
+                if seat.clone().any(|r| {
+                    r.kind == Shop
+                        && ((r.to == 1 && r.value != special.value)
+                            || (r.from > 1 && r.value == special.value))
+                }) {
+                    return Err("首店第三栏和商店专属遗物序列的第一项必须一致。".into());
+                }
+            }
+            if bound {
+                break;
             }
         }
         Ok(())

@@ -16,6 +16,68 @@ fn accepted(p: &Party, value: Value) -> bool {
 }
 
 #[test]
+fn only_mandatory_rules_compete_for_slots() {
+    let p = party(Version::Beta115, &["Ironclad", "Ironclad"]);
+    let run = Run::new("CX79FHSKHB1L", &p).summary();
+    let stock = &run["players"][0]["merchant"];
+    let all =
+        |a: Value, b: Value| json!({"kind":"all","children":[a,{"kind":"all","children":[b]}]});
+    let a = |act, value: &str| json!({"kind":"ancient","act":act,"value":value});
+    assert!(!accepted(&p, all(a(2, "Darv"), a(3, "Darv"))));
+    assert!(!accepted(&p, all(a(2, "Pael"), a(2, "Orobas"))));
+    assert!(accepted(&p, all(a(2, "Darv"), a(2, "Darv"))));
+    assert!(accepted(
+        &p,
+        json!({"kind":"any","children":[a(2,"Darv"),a(3,"Darv")]})
+    ));
+    assert!(accepted(
+        &p,
+        all(a(2, "Darv"), json!({"kind":"not","children":[a(3,"Darv")]}))
+    ));
+    let ids = &p.version.data().shared["Common"];
+    let chest = |i: usize| json!({"kind":"chest","value":ids[i]});
+    assert!(!accepted(&p, all(chest(0), all(chest(1), chest(2)))));
+    assert!(accepted(&p, all(chest(0), all(chest(1), chest(1)))));
+    let potion = |slot: usize, who, from, to| json!({"kind":"shoppotion","value":stock["potions"][slot]["id"],"who":who,"from":from,"to":to});
+    let first = potion(0, 1, 1, 1);
+    let second = potion(1, 1, 1, 1);
+    assert!(!accepted(&p, all(first.clone(), second.clone())));
+    assert!(!accepted(&p, all(first.clone(), potion(0, 1, 2, 2))));
+    assert!(accepted(&p, all(potion(0, 0, 1, 1), potion(1, 0, 1, 1))));
+    assert!(!accepted(
+        &p,
+        json!({"kind":"players","children":[potion(0,0,1,1),potion(1,0,1,1)]})
+    ));
+    assert!(accepted(&p, all(first.clone(), potion(1, 2, 1, 1))));
+    assert!(!accepted(
+        &p,
+        all(first.clone(), all(potion(1, 1, 1, 2), potion(2, 1, 1, 2)))
+    ));
+    assert!(accepted(
+        &p,
+        all(first.clone(), all(potion(1, 1, 1, 2), potion(2, 1, 1, 3)))
+    ));
+    assert!(accepted(
+        &p,
+        json!({"kind":"not","children":[all(first,second)]})
+    ));
+    let special =
+        json!({"kind":"shoprelic","value":stock["relics"][2]["id"],"from":3,"to":3,"who":1});
+    assert!(!accepted(
+        &p,
+        all(
+            special,
+            json!({"kind":"shop","value":run["players"][0]["bags"]["Shop"][1],"who":1})
+        )
+    ));
+    let card = |slot: usize| json!({"kind":"shopcard","value":stock["cards"][slot]["id"],"from":1,"to":5,"on_sale":true,"who":1});
+    assert!(!accepted(&p, all(card(0), card(1))));
+    let drop = |value: &str| json!({"kind":"potion","value":value,"who":1});
+    assert!(!accepted(&p, all(drop("yes"), drop("no"))));
+    assert!(accepted(&p, all(drop("yes"), drop("FirePotion"))));
+}
+
+#[test]
 fn versioned_opening_and_first_act() {
     let heroes = ["Ironclad", "Silent", "Silent"];
     for entry in RELEASES {
