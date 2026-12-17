@@ -98,6 +98,9 @@ impl SeedBlock {
     pub(crate) fn remaining(self) -> usize {
         PAIRS * PAIRS - self.suffix
     }
+    pub(crate) fn parts(self) -> (u64, usize) {
+        (self.prefix.0, self.suffix)
+    }
     /// The inner loop only needs a prefix, one high term and a contiguous
     /// low slice. One division per pair of changing digits, including wrap.
     pub(crate) fn rows(

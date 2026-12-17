@@ -339,8 +339,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 return Ok(());
             }
-            "inspect" | "search" => {
-                let path = args.next().ok_or("请指定 JSON 文件")?;
+            "inspect" | "search" if options.is_none() => {
+                let mut worker = None;
+                let mut verify = false;
+                let mut file_path = None;
+                while let Some(option) = args.next() {
+                    match option.as_str() {
+                        "--gpu-worker" if flag == "search" && worker.is_none() => {
+                            worker = Some(std::path::PathBuf::from(
+                                args.next().ok_or("请指定 GPU 计算程序路径")?,
+                            ))
+                        }
+                        "--verify-gpu" if flag == "search" && !verify => verify = true,
+                        path if (path == "-" || !path.starts_with('-')) && file_path.is_none() => {
+                            file_path = Some(option)
+                        }
+                        _ => return Err(format!("未知或重复的 {flag} 参数 {option}").into()),
+                    }
+                }
+                if verify && worker.is_none() {
+                    return Err("--verify-gpu 需要配合 --gpu-worker 使用".into());
+                }
+                let path = file_path.ok_or("请指定 JSON 文件")?;
                 let file = if path == "-" {
                     use std::io::Read;
                     let mut bytes = Vec::new();
@@ -359,19 +379,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let plan = Plan::new(serde_json::from_slice(&file)?)?;
                     let stdout = std::io::stdout();
                     let mut output = stdout.lock();
-                    plan.execute(
-                        |progress| {
-                            writeln!(output, "{}", serde_json::to_string(&progress).unwrap())
-                                .is_ok()
-                        },
-                        || false,
-                    );
+                    let emit = |progress| {
+                        writeln!(output, "{}", serde_json::to_string(&progress).unwrap()).is_ok()
+                    };
+                    if let Some(worker) = worker {
+                        plan.execute_with_worker(&worker, verify, emit)?;
+                    } else {
+                        plan.execute(emit, || false);
+                    }
                 }
                 return Ok(());
             }
             "--help" | "-h" => {
                 println!(
-                    "spirelens [--port 52784] [--no-browser]\nspirelens detect\nspirelens inspect <file.json>\nspirelens search <file.json>\nspirelens serve [--port 52784] [--origin https://seeds.example.com] [--bind PRIVATE_IPV4 --proxy-secret-file PATH] [--threads N] [--capacity N] [--max-budget N] [--max-results N] [--slice-cpu-ms N] [--slice-wall-ms N] [--default-version VERSION] [--cache-mb 0-128] [--cache-file PATH]\nOnly for local load tests: serve --simulate-eight"
+                    "spirelens [--port 52784] [--no-browser]\nspirelens detect\nspirelens inspect <file.json>\nspirelens search <file.json> [--gpu-worker PATH [--verify-gpu]]\nspirelens serve [--port 52784] [--origin https://seeds.example.com] [--bind PRIVATE_IPV4 --proxy-secret-file PATH] [--threads N] [--capacity N] [--max-budget N] [--max-results N] [--slice-cpu-ms N] [--slice-wall-ms N] [--default-version VERSION] [--cache-mb 0-128] [--cache-file PATH]\nOnly for local load tests: serve --simulate-eight"
                 );
                 return Ok(());
             }

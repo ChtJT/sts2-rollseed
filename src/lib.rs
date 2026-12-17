@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod engine;
 mod estimate;
 mod fast;
+mod gpu;
 pub mod install;
 pub mod merchant;
 mod prefilter;

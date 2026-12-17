@@ -10,11 +10,11 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-struct ShopDraw {
-    draw: usize,
-    len: usize,
-    mask: u64,
-    slots: u8,
+pub(crate) struct ShopDraw {
+    pub draw: usize,
+    pub len: usize,
+    pub mask: u64,
+    pub slots: u8,
 }
 impl ShopDraw {
     // A child shuffle starts from this exact parent output. The second
@@ -488,26 +488,35 @@ impl Prefilter {
     pub(crate) fn sparse(&self) -> bool {
         self.first.first().is_some_and(|d| d.size < 1 << 63) || self.shops.len() >= 2
     }
-    #[inline]
-    fn rest(&self, h: u64) -> bool {
-        if !self.shops.is_empty() {
-            // Seats refer to draws from one shared parent. Multiple targets
-            // can share a bag and must see the very same shuffle seed.
-            let mut parent = Dice::stream(h, "up_front");
-            let mut next = 0;
-            let mut seed = 0;
-            for item in &self.shops {
-                if item.draw >= next {
-                    parent.skip(item.draw - next);
-                    seed = parent.draw();
-                    next = item.draw + 1;
-                }
-                if !item.allows(seed) {
-                    return false;
-                }
+    pub(crate) fn device_checks(&self) -> (&[Draw], &[ShopDraw]) {
+        (&self.first, &self.shops)
+    }
+}
+#[inline]
+pub(crate) fn shop_checks(shops: &[ShopDraw], h: u64) -> bool {
+    if !shops.is_empty() {
+        // Seats refer to draws from one shared parent. Multiple targets
+        // can share a bag and must see the very same shuffle seed.
+        let mut parent = Dice::stream(h, "up_front");
+        let mut next = 0;
+        let mut seed = 0;
+        for item in shops {
+            if item.draw >= next {
+                parent.skip(item.draw - next);
+                seed = parent.draw();
+                next = item.draw + 1;
+            }
+            if !item.allows(seed) {
+                return false;
             }
         }
-        self.gates.iter().all(|g| g.ok(h))
+    }
+    true
+}
+impl Prefilter {
+    #[inline]
+    fn rest(&self, h: u64) -> bool {
+        shop_checks(&self.shops, h) && self.gates.iter().all(|g| g.ok(h))
     }
     pub(crate) fn visit(
         &self,

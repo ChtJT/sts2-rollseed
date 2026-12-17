@@ -478,18 +478,106 @@ impl Plan {
         Ok(Self { scan, pool })
     }
 
-    pub fn execute(mut self, mut emit: impl FnMut(Progress) -> bool, closed: impl Fn() -> bool) {
+    pub fn execute(self, emit: impl FnMut(Progress) -> bool, closed: impl Fn() -> bool) {
+        self.drive(None, false, emit, closed)
+            .expect("CPU search has no worker errors");
+    }
+
+    /// Only the local CLI can opt into an executable worker. It cannot
+    /// change the query or supply hits, only candidate indices.
+    pub fn execute_with_worker(
+        self,
+        path: &std::path::Path,
+        verify: bool,
+        emit: impl FnMut(Progress) -> bool,
+    ) -> Result<(), String> {
+        let worker = match crate::gpu::Worker::start(path, &self.scan.prefilter, verify) {
+            Ok(w) => Some(w),
+            Err(e) if verify => return Err(e),
+            Err(e) => {
+                eprintln!("GPU 预筛不可用，改用 CPU。{e}");
+                None
+            }
+        };
+        self.drive(worker, verify, emit, || false)
+    }
+
+    fn drive(
+        mut self,
+        mut worker: Option<crate::gpu::Worker>,
+        strict: bool,
+        mut emit: impl FnMut(Progress) -> bool,
+        closed: impl Fn() -> bool,
+    ) -> Result<(), String> {
         if !emit(self.scan.initial()) {
-            return;
+            return Ok(());
         }
         while !closed() {
-            if let Some(progress) = self.pool.install(|| self.scan.advance(true)) {
+            let frame = if let Some(device) = worker.as_mut() {
+                match self.scan.advance_device(device) {
+                    Ok(value) => value,
+                    Err(e) if strict => {
+                        return Err(format!(
+                            "{e}。当前断点 {}",
+                            self.scan.base.string(self.scan.scanned)
+                        ));
+                    }
+                    Err(e) => {
+                        eprintln!("GPU 预筛中断，从上次确认的断点改用 CPU。{e}");
+                        worker = None;
+                        continue;
+                    }
+                }
+            } else {
+                self.pool.install(|| self.scan.advance(true))
+            };
+            if let Some(progress) = frame {
                 let done = progress.done;
                 if !emit(progress) || done {
-                    return;
+                    break;
                 }
             }
         }
+        Ok(())
+    }
+}
+impl Scan {
+    fn advance_device(
+        &mut self,
+        device: &mut crate::gpu::Worker,
+    ) -> Result<Option<Progress>, String> {
+        let from = self.scanned;
+        let block = SeedBlock::new(self.base.at(from));
+        let q = &self.request;
+        let count = (q.budget - from)
+            .min(block.remaining())
+            .min(crate::gpu::MAX_SEEDS);
+        // A failure before this point never commits a partial or stale mask.
+        let words = device.candidates(block, count)?;
+        for (word, mut bits) in words.into_iter().enumerate() {
+            while bits != 0 {
+                let offset = word * 32 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let bytes = self.base.at(from + offset);
+                let run = Run::new(std::str::from_utf8(&bytes).unwrap(), &q.party);
+                if q.filter.matches(&run) {
+                    self.results.push(Self::snapshot(q, &self.groups, &run));
+                    self.found += 1;
+                    if self.found == q.limit {
+                        self.scanned = from + offset + 1;
+                        return Ok(Some(self.report(Some("limit"))));
+                    }
+                }
+            }
+        }
+        self.scanned += count;
+        if self.scanned == q.budget {
+            return Ok(Some(self.report(Some("budget"))));
+        }
+        Ok(
+            (!self.results.is_empty() || self.timer.elapsed().as_millis() - self.last >= 120)
+                .then(|| self.report(None)),
+        )
     }
 }
 

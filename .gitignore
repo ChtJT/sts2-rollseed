@@ -16,5 +16,12 @@ node_modules/
 /target/
 /verification/
 /.tools/
+/gpu/reference
+/gpu/metal/spirelens-metal
+/gpu/cuda/spirelens-cuda
+/gpu/**/*.exe
+/gpu/**/*.obj
+/gpu/**/*.exp
+/gpu/**/*.lib
 *.tar.gz
 *.zip
