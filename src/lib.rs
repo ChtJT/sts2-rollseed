@@ -4,6 +4,7 @@ pub mod engine;
 mod estimate;
 pub mod install;
 pub mod merchant;
+mod prefilter;
 pub mod query;
 pub mod rng;
 pub mod search;

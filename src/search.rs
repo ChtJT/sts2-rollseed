@@ -1,8 +1,9 @@
 use crate::{
     catalog::Party,
     engine::Run,
+    prefilter::Prefilter,
     query::Rule,
-    rng::{ALPHABET, normalize},
+    rng::{ALPHABET, SeedBlock, normalize},
 };
 use rand::Rng;
 use rayon::prelude::*;
@@ -120,6 +121,7 @@ impl Counter {
 /// at a time so even a large queue cannot multiply the CPU thread count.
 pub struct Scan {
     request: Request,
+    prefilter: Prefilter,
     groups: Vec<Rule>,
     base: Counter,
     start: String,
@@ -150,6 +152,7 @@ impl Scan {
         q.filter.prioritize(q.party.version);
         let base = Counter::parse(&q.start)?;
         Ok(Self {
+            prefilter: Prefilter::new(&q.filter, &q.party),
             request: q,
             groups,
             base,
@@ -244,16 +247,30 @@ impl Scan {
         let end = q.budget.min(self.scanned + chunk);
         let metered = self.window.is_some();
         let mut used = Duration::ZERO;
+        let offset = self.scanned;
+        let block = self
+            .prefilter
+            .enabled()
+            .then(|| SeedBlock::new(self.base.at(offset)));
+        let permits = |i: usize| {
+            block
+                .as_ref()
+                .and_then(|s| s.at(i - offset))
+                .is_none_or(|h| self.prefilter.permits(h))
+        };
         if parallel {
             let mut hits = vec![false; end - self.scanned];
-            let offset = self.scanned;
             used += hits
                 .par_chunks_mut(128)
                 .enumerate()
                 .map(|(idx, chunk)| {
                     timed(metered, || {
                         for (j, hit) in chunk.iter_mut().enumerate() {
-                            let bytes = self.base.at(offset + idx * 128 + j);
+                            let i = offset + idx * 128 + j;
+                            if !permits(i) {
+                                continue;
+                            }
+                            let bytes = self.base.at(i);
                             let code = std::str::from_utf8(&bytes).unwrap();
                             *hit = q.filter.matches(&Run::new(code, &q.party));
                         }
@@ -281,10 +298,14 @@ impl Scan {
             let from = self.scanned;
             used += timed(metered, || {
                 while self.scanned < end && self.found < q.limit {
-                    let bytes = self.base.at(self.scanned);
+                    let i = self.scanned;
+                    self.scanned += 1;
+                    if !permits(i) {
+                        continue;
+                    }
+                    let bytes = self.base.at(i);
                     let code = std::str::from_utf8(&bytes).unwrap();
                     let run = Run::new(code, &q.party);
-                    self.scanned += 1;
                     if q.filter.matches(&run) {
                         self.results.push(snapshot(&run));
                         self.found += 1;
@@ -387,6 +408,76 @@ impl Inspection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    #[test]
+    fn split_hash_matches_across_digit_carries() {
+        for start in [
+            "ZZZZZZZZZZZZ",
+            "ABCDEF12ZZ50",
+            "000000000000",
+            "12345678HXZZ",
+        ] {
+            let base = Counter::parse(start).unwrap();
+            for k in [0, 1, 128, 8192, 1_336_336, 90_000_000] {
+                let hashes = SeedBlock::new(base.at(k));
+                for offset in 0..8192 {
+                    if let Some(h) = hashes.at(offset) {
+                        assert_eq!(h, crate::rng::hash(&base.string(k + offset)));
+                    } else {
+                        assert_ne!(&base.at(k)[..8], &base.at(k + offset)[..8]);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn prefilter_matches_direct_scan_with_wrap_and_or() {
+        for filter in [
+            json!({"kind":"all","children":[{"kind":"eventstatic","value":"UnrestSite","to":5},{"kind":"opening","who":1,"value":"silken_tress"}]}),
+            json!({"kind":"any","children":[{"kind":"event","value":"DollRoom"},{"kind":"opening","value":"golden_pearl","who":1}]}),
+            json!({"kind":"any","children":[{"kind":"event","value":"DollRoom"},{"kind":"eventstatic","value":"UnrestSite","to":4}]}),
+            json!({"kind":"not","children":[{"kind":"event","value":"DollRoom"}]}),
+            json!({"kind":"players","children":[{"kind":"opening","value":"silken_tress"}]}),
+        ] {
+            let input = json!({"party":{"version":"0.115.0","players":["Ironclad","Silent","Silent"]},
+                "filter":filter,"limit":80,"budget":4000,"start":"ZZZZZZZZZZXF","compact":true});
+            let q: Request = serde_json::from_value(input.clone()).unwrap();
+            let base = Counter::parse(&q.start).unwrap();
+            let expected: Vec<_> = (0..q.budget)
+                .filter(|&i| q.filter.matches(&Run::new(&base.string(i), &q.party)))
+                .take(q.limit)
+                .collect();
+            assert!(!expected.is_empty());
+            for parallel in [false, true] {
+                let mut scan =
+                    Scan::new(serde_json::from_value(input.clone()).unwrap(), false).unwrap();
+                let mut seeds = vec![];
+                loop {
+                    if let Some(frame) = scan.advance(parallel) {
+                        seeds.extend(
+                            frame
+                                .results
+                                .into_iter()
+                                .map(|r| r["seed"].as_str().unwrap().to_owned()),
+                        );
+                        if frame.done {
+                            let end = if expected.len() == q.limit {
+                                expected.last().unwrap() + 1
+                            } else {
+                                q.budget
+                            };
+                            assert_eq!(frame.next, base.string(end));
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(
+                    seeds,
+                    expected.iter().map(|&i| base.string(i)).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
     #[test]
     fn carries() {
         let base = Counter::parse("ZZZZZZZZZZZZ").unwrap();

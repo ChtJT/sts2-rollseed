@@ -1,7 +1,13 @@
 //! Numerical primitives. Overflow is part of the specification, including in debug builds.
 use std::num::Wrapping as W;
+use std::sync::LazyLock;
 
 pub const ALPHABET: &[u8; 34] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const P: u64 = 11400714785074694791;
+const Q: u64 = 14029467366897019727;
+const R: u64 = 1609587929392839161;
+const S: u64 = 9650029242287828579;
+const T: u64 = 2870177450012600261;
 
 pub fn normalize(input: &str) -> Result<String, String> {
     let code = input
@@ -19,11 +25,7 @@ pub fn normalize(input: &str) -> Result<String, String> {
 pub fn hash(text: &str) -> u64 {
     let mut bytes = text.as_bytes();
     assert!(bytes.len() < 32);
-    let p = W(11400714785074694791u64);
-    let q = W(14029467366897019727u64);
-    let r = W(1609587929392839161u64);
-    let s = W(9650029242287828579u64);
-    let t = W(2870177450012600261u64);
+    let [p, q, r, s, t] = [P, Q, R, S, T].map(W);
     let mut h = t + W(bytes.len() as u64);
     while bytes.len() >= 8 {
         let part = W(u64::from_le_bytes(bytes[..8].try_into().unwrap()));
@@ -39,9 +41,56 @@ pub fn hash(text: &str) -> u64 {
     for &b in bytes {
         h = W((h ^ (W(b as u64) * t)).0.rotate_left(11)) * p;
     }
-    h = (h ^ (h >> 33)) * q;
-    h = (h ^ (h >> 29)) * r;
+    finish(h)
+}
+#[inline]
+fn finish(mut h: W<u64>) -> u64 {
+    h = (h ^ (h >> 33)) * W(Q);
+    h = (h ^ (h >> 29)) * W(R);
     h.0 ^ (h.0 >> 32)
+}
+
+// Search codes are exactly 8 + 4 bytes. The last little-endian word
+// contributes two additive terms before the XOR. Share 18,496 bytes across
+// every worker, never a full 34^4 table per query.
+const PAIRS: usize = 34 * 34;
+static TERMS: LazyLock<[[W<u64>; PAIRS]; 2]> = LazyLock::new(|| {
+    [0, 16].map(|shift| {
+        std::array::from_fn(|i| {
+            let pair = u16::from_le_bytes([ALPHABET[i / 34], ALPHABET[i % 34]]);
+            W(u64::from(pair) << shift) * W(P)
+        })
+    })
+});
+
+pub(crate) struct SeedBlock {
+    prefix: W<u64>,
+    suffix: usize,
+}
+
+impl SeedBlock {
+    pub(crate) fn new(base: [u8; 12]) -> Self {
+        let word = W(u64::from_le_bytes(base[..8].try_into().unwrap()));
+        let h = W(T + 12) ^ (W((word * W(Q)).0.rotate_left(31)) * W(P));
+        let prefix = W(h.0.rotate_left(27)) * W(P) + W(S);
+        let suffix = base[8..].iter().fold(0usize, |i, b| {
+            i * 34 + ALPHABET.iter().position(|a| a == b).unwrap()
+        });
+        Self { prefix, suffix }
+    }
+
+    /// After a carry into the prefix, use the ordinary hash until the next
+    /// work slice starts with its own prefix. This includes alphabet wrap.
+    #[inline]
+    pub(crate) fn at(&self, offset: usize) -> Option<u64> {
+        let k = self.suffix + offset;
+        if k >= PAIRS * PAIRS {
+            return None;
+        }
+        let table = &*TERMS;
+        let h = self.prefix ^ (table[0][k / PAIRS] + table[1][k % PAIRS]);
+        Some(finish(W(h.0.rotate_left(23)) * W(Q) + W(R)))
+    }
 }
 
 #[derive(Clone)]
