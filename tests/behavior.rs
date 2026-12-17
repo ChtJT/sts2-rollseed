@@ -3,7 +3,7 @@ use spirelens::{
     catalog::{DATA, Party, TIERS, options},
     engine::Run,
     query::Rule,
-    search::{Inspection, Plan, Progress},
+    search::{Inspection, Plan, Progress, Scan},
 };
 fn example() -> Party {
     serde_json::from_value(json!({"players":["Ironclad","Silent","Silent"]})).unwrap()
@@ -238,5 +238,55 @@ fn reordered_parallel_filter_matches_direct_scan() {
             || false,
         );
         assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn service_slices_preserve_desktop_order_and_cursor() {
+    let mut input = json!({"party":{"version":"0.113.1","players":["Fool","Silent","Defect","Ironclad"]},
+        "filter":{"kind":"all","children":[
+            {"kind":"opening","who":1,"value":"silken_tress"},
+            {"kind":"shopcard","who":4,"value":"TrueGrit","from":3,"to":4,"on_sale":true}
+        ]},"budget":25000, "limit":20, "start":"CX79FHSKHB1L"});
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    for limit in [1, 20] {
+        input["limit"] = json!(limit);
+        let mut expected = Vec::new();
+        let mut cursor = String::new();
+        Plan::new(serde_json::from_value(input.clone()).unwrap())
+            .unwrap()
+            .execute(
+                |batch| {
+                    expected.extend(batch.results);
+                    cursor = batch.next;
+                    true
+                },
+                || false,
+            );
+        assert!(!expected.is_empty());
+        for alternate in [false, true] {
+            let mut scan =
+                Scan::new(serde_json::from_value(input.clone()).unwrap(), false).unwrap();
+            let mut result = Vec::new();
+            let mut step = 0;
+            assert_eq!(scan.initial().next, input["start"]);
+            loop {
+                step += 1;
+                let parallel = alternate && step % 2 == 0;
+                if let Some(batch) = pool.install(|| scan.advance(parallel)) {
+                    assert!(!batch.simulation);
+                    result.extend(batch.results);
+                    assert_eq!(result.len(), batch.found);
+                    if batch.done {
+                        assert_eq!(batch.next, cursor);
+                        assert_eq!(expected, result);
+                        break;
+                    }
+                }
+            }
+        }
     }
 }

@@ -55,14 +55,14 @@ pub struct Battle {
     pub(crate) rarity_after: f32,
 }
 
-pub(crate) fn potion_tier(rng: &mut Dice) -> Id {
+pub(crate) fn potion_tier(rng: &mut Dice) -> usize {
     let roll = rng.fraction();
     if roll < 0.10 {
-        "Rare"
+        2
     } else if roll < 0.35 {
-        "Uncommon"
+        1
     } else {
-        "Common"
+        0
     }
 }
 
@@ -85,6 +85,7 @@ fn reward_cost(pick: &str, hero: &str) -> usize {
 fn rewards(personal: u64, party: &Party, seat: usize, granted: &[Id]) -> [Battle; 3] {
     let hero = &party.players[seat];
     let pool = party.cards(seat);
+    let tiers = TIERS.map(|t| &pool[t]);
     let detailed = party.version.detailed_rewards();
     let statue = granted.contains(&"WhiteBeastStatue");
     let wheel = granted.contains(&"PrayerWheel");
@@ -113,7 +114,7 @@ fn rewards(personal: u64, party: &Party, seat: usize, granted: &[Id]) -> [Battle
         let gold = detailed.then_some(if aubergine { 15 } else { amount as u8 });
         let potion_id = if potion && detailed {
             let tier = potion_tier(&mut rng);
-            let options = &party.version.data().roster[hero].potions[tier];
+            let options = &party.version.data().roster[hero].potions[TIERS[tier]];
             Some(options[rng.index(options.len())].as_str())
         } else {
             if potion {
@@ -124,28 +125,23 @@ fn rewards(personal: u64, party: &Party, seat: usize, granted: &[Id]) -> [Battle
         // Prayer Wheel offers two independently deduplicated bundles. Rarity
         // progress carries across both bundles and the next encounter.
         let mut bundle = || {
-            let mut cards = [""; 3];
-            for k in 0..3 {
+            let mut used = [(0, 0); 3];
+            std::array::from_fn(|k| {
                 let roll = rng.fraction();
                 let rare = base + pity;
                 let tier = if roll < rare {
-                    "Rare"
+                    2
                 } else if roll < rare + 0.37 {
-                    "Uncommon"
+                    1
                 } else {
-                    "Common"
+                    0
                 };
-                pity = if tier == "Rare" { -0.05 } else { pity + step };
-                let allowed = pool[tier]
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|id| !cards[..k].contains(id));
-                let index = rng.index(allowed.clone().count());
-                let chosen = allowed.into_iter().nth(index).expect("empty reward pool");
-                cards[k] = chosen;
+                pity = if tier == 2 { -0.05 } else { pity + step };
+                let index = rng.excluding(tiers[tier].len(), tier, &used[..k]);
+                used[k] = (tier, index);
                 rng.draw();
-            }
-            cards
+                tiers[tier][index].as_str()
+            })
         };
         Battle {
             potion,
@@ -336,11 +332,11 @@ pub struct Run<'a> {
     code: &'a str,
     seed: u64,
     pub party: &'a Party,
-    offers: [OnceCell<Offer>; 4],
-    capsules: [OnceCell<Vec<Id>>; 4],
-    battles: [OnceCell<[Battle; 3]>; 4],
-    inventories: [OnceCell<Bags>; 4],
-    shops: [OnceCell<Inventory>; 4],
+    offers: [OnceCell<Offer>; SIMULATED_SEATS],
+    capsules: [OnceCell<Vec<Id>>; SIMULATED_SEATS],
+    battles: [OnceCell<[Battle; 3]>; SIMULATED_SEATS],
+    inventories: [OnceCell<Bags>; SIMULATED_SEATS],
+    shops: [OnceCell<Inventory>; SIMULATED_SEATS],
     acts: OnceCell<[Act; 3]>,
     chests: OnceCell<[Vec<Id>; 3]>,
 }
@@ -412,6 +408,63 @@ impl<'a> Run<'a> {
     pub fn bags(&self, i: usize) -> &Bags {
         self.inventories[i].get_or_init(|| inventory(self.seed, self.party, i))
     }
+    /// Independent beta shuffles mean a merchant-only query can stop each
+    /// Fisher-Yates shuffle as soon as the relevant tail is known. Queries
+    /// that needed the full bags already use the cached order instead.
+    pub(crate) fn shop_relics(
+        &self,
+        seat: usize,
+        tiers: [usize; 2],
+        excluded: &[String],
+    ) -> [Id; 3] {
+        let deck = &self.party.version.data().roster[&self.party.players[seat]].bags;
+        let skip = usize::from(tiers[0] == tiers[1]);
+        let eligible = |id: &str| !excluded.iter().any(|x| x == id);
+        const MAX_BAG: usize = 64;
+        if self.inventories[seat].get().is_some()
+            || !self.party.version.split_shuffle()
+            || TIERS.iter().any(|&t| deck[t].len() > MAX_BAG)
+        {
+            let bags = self.bags(seat);
+            let draw = |tier: usize, n: usize| {
+                bags[TIERS[tier]]
+                    .iter()
+                    .copied()
+                    .rev()
+                    .filter(|id| eligible(id))
+                    .nth(n)
+                    .expect("no eligible relic")
+            };
+            return [draw(tiers[0], 0), draw(tiers[1], skip), bags["Shop"][0]];
+        }
+        let mut initial = upfront(self.seed, seat, self.party.version);
+        let uncommon = initial.draw();
+        let seeds = [initial.draw(), uncommon, initial.draw()];
+        let mut special = Dice::new(initial.draw());
+        let draw = |tier: usize, mut n: usize| {
+            let mut rng = Dice::new(seeds[tier]);
+            let items = &deck[TIERS[tier]];
+            let mut order: [u8; MAX_BAG] = std::array::from_fn(|i| i as u8);
+            for last in (0..items.len()).rev() {
+                let index = rng.index(last + 1);
+                let id = items[order[index] as usize].as_str();
+                order[index] = order[last];
+                if eligible(id) {
+                    if n == 0 {
+                        return id;
+                    }
+                    n -= 1;
+                }
+            }
+            unreachable!("no eligible merchant relic")
+        };
+        let shop = &deck["Shop"];
+        [
+            draw(tiers[0], 0),
+            draw(tiers[1], skip),
+            &shop[special.index(shop.len())],
+        ]
+    }
     pub fn merchant(&self, i: usize) -> Option<&Inventory> {
         let pools = self.party.version.data().merchant.as_ref()?;
         Some(
@@ -447,6 +500,10 @@ impl<'a> Run<'a> {
                 player
             })
             .collect();
-        json!({"version":self.party.version,"seed":self.code,"players":players,"acts":self.acts(),"chests":self.chests()})
+        let mut out = json!({"version":self.party.version,"seed":self.code,"players":players,"acts":self.acts(),"chests":self.chests()});
+        if self.party.players.len() > STANDARD_SEATS {
+            out["simulation"] = json!(true);
+        }
+        out
     }
 }

@@ -414,6 +414,8 @@ async function apiError(res) {
   let msg = `请求失败（${res.status}）`;
   try { const j = await res.json(); if (j?.error) msg = j.error; } catch { /* 非 JSON */ }
   if (res.status === 409 && msg.startsWith('请求失败')) msg = '已有搜索在进行，请稍后再试。';
+  if (res.status === 429 && msg.startsWith('请求失败')) msg = '当前请求过多，请稍后再试。';
+  if ([502, 503, 504].includes(res.status) && msg.startsWith('请求失败')) msg = '计算服务暂时不可用，请稍后再试。';
   return new Error(msg);
 }
 async function post(url, body, signal) {
@@ -722,12 +724,13 @@ function loadDraft() {
 /* ───────── 搜索 ───────── */
 function readSettings() {
   const st = S.settings;
-  st.limit = clamp(int($('#limit').value, 10), 1, 200);
-  st.budget = clamp(int($('#budget').value, 100000), 1, 100000000);
-  st.workers = clamp(int($('#workers').value, 0), 0, cat.workers || 1);
+  st.limit = clamp(int($('#limit').value, 10), 1, cat.service?.max_results || 200);
+  st.budget = clamp(int($('#budget').value, 100000), 1, cat.service?.max_budget || 100000000);
+  st.workers = cat.service ? 0 : clamp(int($('#workers').value, 0), 0, cat.workers || 1);
   st.start = $('#start').value.trim();
   $('#limit').value = st.limit; $('#budget').value = st.budget;
-  $('#settingsText').textContent = `${st.limit} 个 · 扫描 ${wan(st.budget)} · ${st.workers ? st.workers + ' 线程' : '自动线程'}`;
+  const mode = cat.service ? '服务端计算' : st.workers ? st.workers + ' 线程' : '自动线程';
+  $('#settingsText').textContent = `${st.limit} 个 · 扫描 ${wan(st.budget)} · ${mode}`;
   saveDraft();
 }
 function blocking() {
@@ -773,7 +776,7 @@ async function startSearch(resume) {
     else { run.status = run.session.scanned ? 'stopped' : 'error'; run.message = e.message || '搜索失败。'; if (!run.session.scanned) run.next = prev ? prev.next : ''; }
   } finally {
     controller = null;
-    if ($('#noResults') && run.status !== 'running') $('#noResults').textContent = run.status === 'error' ? '请调整查询条件后重试。' : '本次扫描范围内没有命中。可放宽条件或继续搜索。';
+    if ($('#noResults') && run.status !== 'running') $('#noResults').textContent = run.message || '本次扫描范围内没有命中。可放宽条件或继续搜索。';
     updateProgress(); updateActions();
     if (run.status === 'done') toast(run.found ? `搜索完成，共找到 ${run.found} 个种子。` : '搜索完成，未找到符合条件的种子。');
     else if (run.status === 'error') toast(run.message, true);
@@ -1132,7 +1135,7 @@ function openHistory() {
   });
   modal('实战核对', h('div', { class: 'source' },
     h('p', { text: '选择 Steam 存档的 history 目录里的一局 .run 文件。支持标准模式和 1–4 人队伍。' }),
-    h('p', { class: 'hint', text: '文件由浏览器读取，原文件和玩家身份不会上传。本次核对不会保存历史记录或更改当前查询。' }),
+    h('p', { class: 'hint', text: '原文件和玩家身份只在浏览器中读取。点击核对后，种子、版本、角色顺序、进阶、卡牌组数及可模拟的开局领取会发送到' + (cat.service ? '当前站点的计算服务器。' : '运行塔镜的电脑。') }),
     h('label', { class: 'filepick' }, '选择 .run 文件', file), status), true);
 }
 
@@ -1350,7 +1353,7 @@ function openHelp() {
     h('h4', { text: '规则版本' }),
     h('p', { text: '点击顶部版本号切换主线或 Beta。草稿、预设、收藏和续搜按版本区分。通过 SSH 访问时，可导入自己电脑的版本文件。' }),
     h('h4', { text: '计算前提' }), notesList(),
-    h('h4', { text: '隐私' }), h('p', { text: '计算在运行塔镜的电脑上完成。通过 SSH 预览时，查询会交给开发机。预设与收藏只保存在当前浏览器。' })));
+    h('h4', { text: '隐私' }), h('p', { text: (cat.service ? '筛选和分析请求会发送到当前站点的服务器。' : '计算在运行塔镜的电脑上完成。通过 SSH 预览时，查询会交给开发机。') + '预设与收藏只保存在当前浏览器。' })));
 }
 
 /* ───────── 规则版本 ───────── */
@@ -1447,6 +1450,7 @@ function renderVersion() {
   $('#verline').replaceChildren(
     h('span', { class: 'dot' + (beta ? ' beta' : '') }),
     h('span', { text: `当前规则 · ${versionText(S.version)}` }),
+    ...(cat.service ? [h('span', { class: 'tag', text: '服务端计算' })] : []),
     ...(mismatch ? [h('span', { class: 'warn', text: ` · ${mismatch}` })] : []),
     h('button', { class: 'text', text: '切换版本', onclick: openVersions }));
 }
@@ -1524,11 +1528,11 @@ function openVersions() {
     h('p', { class: 'hint first', text: '选择用于计算的游戏版本。不同版本的角色、遗物池、事件与随机规则不同，结果不能跨版本套用。选择会保存在本机浏览器。' }),
     h('div', { class: 'vlist' }, meta.versions.length ? meta.versions.map(option) : h('p', { class: 'empty', text: '服务端没有提供版本列表。' })),
     h('section', { class: 'card source' },
-      h('h4', { text: meta.local ? '预览脚本检测到的本机版本' : '运行塔镜的电脑' }),
+      h('h4', { text: meta.local ? '预览脚本检测到的本机版本' : cat.service ? '服务端计算' : '运行塔镜的电脑' }),
       d ? h('p', {}, `检测到 ${[d.version, d.branch && branchName(d.branch), d.build && '构建 ' + d.build].filter(Boolean).join(' · ')}`,
         dm ? (dm.info.version === S.version ? h('span', { class: 'tag', text: '与当前一致' }) : h('button', { class: 'text', text: `切换到 ${dm.info.version}`, onclick: () => switchVersion(dm.info.version) })) : h('span', { class: 'warn', text: ' · 不在支持列表中' }))
-        : h('p', { text: '服务端没有检测到游戏安装。' }),
-      h('p', { class: 'hint', text: meta.local ? '仅从启动预览的电脑读取版本标记，通过 SSH 在开发机上计算。' : '通过 SSH 转发时，自动检测针对远程开发机。可用下方文件匹配自己电脑上的游戏。' })),
+        : h('p', { text: cat.service ? '在线模式不会自动读取游戏安装。' : '服务端没有检测到游戏安装。' }),
+      h('p', { class: 'hint', text: meta.local ? '仅从启动预览的电脑读取版本标记，通过 SSH 在开发机上计算。' : cat.service ? '用下方文件匹配自己电脑上的版本，或直接选择上面的规则。' : '通过 SSH 转发时，自动检测针对远程开发机。可用下方文件匹配自己电脑上的游戏。' })),
     h('section', { class: 'card source' },
       h('h4', { text: '用安装文件匹配版本' }),
       h('p', { class: 'hint', text: '文件只在本浏览器中读取，不会上传。Steam 清单位于 Steam 库的 steamapps/appmanifest_2868840.acf；release_info.json 位于游戏安装目录。' }),
@@ -1568,6 +1572,15 @@ function bind() {
   $('#shopAfter').addEventListener('change', e => { S.party.shop_after = int(e.target.value, 1); changed(); });
   $('#workers').replaceChildren(h('option', { value: '0', text: `自动（${cat.workers}）` }), ...Array.from({ length: cat.workers || 1 }, (_, i) => h('option', { value: String(i + 1), text: `${i + 1} 线程` })));
   $('#limit').value = S.settings.limit; $('#budget').value = S.settings.budget; $('#workers').value = String(clamp(S.settings.workers, 0, cat.workers || 1)); $('#start').value = S.settings.start || '';
+  if (cat.service) {
+    const limits = cat.service;
+    $('#limit').max = String(limits.max_results);
+    $('#budget').max = String(limits.max_budget);
+    $('#workers').replaceChildren(h('option', { value: '0', text: '服务端分配' }));
+    $('#workers').disabled = true;
+    $('#serviceLimits').textContent = `每次最多扫描 ${wan(limits.max_budget)} 颗，返回 ${limits.max_results} 条结果。达到上限后可继续搜索。`;
+    $('#serviceLimits').hidden = false;
+  }
   ['limit', 'budget', 'workers', 'start'].forEach(id => $('#' + id).addEventListener('change', readSettings));
   $('#code').value = S.code;
   $('#code').addEventListener('keydown', e => { if (e.key === 'Enter') inspect(); });

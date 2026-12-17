@@ -211,7 +211,14 @@ impl Rule {
     }
 
     pub fn validate(&self, party: &Party) -> Result<(), String> {
-        party.check()?;
+        self.validate_for_simulation(party, false)
+    }
+    pub(crate) fn validate_for_simulation(
+        &self,
+        party: &Party,
+        simulation: bool,
+    ) -> Result<(), String> {
+        party.check_for_simulation(simulation)?;
         let mut nodes = 0;
         self.check(party, false, true, 0, &mut nodes)
     }

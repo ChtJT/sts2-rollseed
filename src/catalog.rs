@@ -74,6 +74,8 @@ impl Version {
     }
 }
 pub const TIERS: [&str; 3] = ["Common", "Uncommon", "Rare"];
+pub const STANDARD_SEATS: usize = 4;
+pub const SIMULATED_SEATS: usize = 8;
 pub const ANCIENTS: [&[&str]; 3] = [
     &["Neow"],
     &["Orobas", "Pael", "Tezcatara", "Darv"],
@@ -143,6 +145,8 @@ pub fn positive_allowed(value: &str, curse: &str, multi: bool) -> bool {
 }
 
 pub type Pools = BTreeMap<String, Vec<String>>;
+/// Pre-sorted by card type and rarity, preserving the order of the reward pool.
+pub(crate) type ShopCards = [[Vec<String>; 3]; 3];
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Deck {
     pub solo: Pools,
@@ -153,6 +157,8 @@ pub struct Deck {
     // [unlocked group count][solo/multi], built once to keep scans allocation-free.
     #[serde(skip)]
     partial_cards: Vec<[Pools; 2]>,
+    #[serde(skip)]
+    shop_cards: Vec<[ShopCards; 2]>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Region {
@@ -231,6 +237,7 @@ fn beta_catalog(version: Version) -> Catalog {
             bags: fool.bags,
             potions: Pools::new(),
             partial_cards: vec![],
+            shop_cards: vec![],
         },
     );
     if version == Version::Beta113 {
@@ -248,6 +255,20 @@ fn beta_catalog(version: Version) -> Catalog {
                     .extend_from_slice(&potions113["shared"][tier]);
             }
             let groups = &data.card_unlocks[hero];
+            let stock = data.merchant.as_ref().expect("merchant data");
+            // Build all progress levels once, instead of looking up hundreds
+            // of card types in a string map for every seat of every seed.
+            let index_shop = |cards: &Pools| {
+                ["Attack", "Skill", "Power"].map(|kind| {
+                    TIERS.map(|tier| {
+                        cards[tier]
+                            .iter()
+                            .filter(|id| stock.types[*id] == kind)
+                            .cloned()
+                            .collect()
+                    })
+                })
+            };
             for n in 0..groups.len() {
                 let filtered = [&deck.solo, &deck.multi].map(|cards| {
                     let mut filtered = cards.clone();
@@ -256,8 +277,11 @@ fn beta_catalog(version: Version) -> Catalog {
                     }
                     filtered
                 });
+                deck.shop_cards.push(filtered.each_ref().map(index_shop));
                 deck.partial_cards.push(filtered);
             }
+            deck.shop_cards
+                .push([&deck.solo, &deck.multi].map(index_shop));
         }
     }
     data
@@ -282,6 +306,11 @@ pub struct Party {
     pub shop_after: Option<u8>,
 }
 impl Party {
+    pub(crate) fn shop_cards(&self, seat: usize) -> &'static ShopCards {
+        let deck = &self.version.data().roster[&self.players[seat]];
+        let level = self.card_unlocks.get(seat).copied().unwrap_or(3);
+        &deck.shop_cards[level as usize][usize::from(self.multi())]
+    }
     pub fn multi(&self) -> bool {
         self.players.len() > 1
     }
@@ -297,7 +326,12 @@ impl Party {
         self.picks.get(i).map(String::as_str).unwrap_or("")
     }
     pub fn check(&self) -> Result<(), String> {
-        if !(1..=4).contains(&self.players.len())
+        self.check_for_simulation(false)
+    }
+    pub(crate) fn check_for_simulation(&self, enabled: bool) -> Result<(), String> {
+        // Extra seats are only for the explicitly enabled, loopback benchmark.
+        let eight = enabled && self.players.len() == SIMULATED_SEATS;
+        if (!eight && !(1..=STANDARD_SEATS).contains(&self.players.len()))
             || self
                 .players
                 .iter()

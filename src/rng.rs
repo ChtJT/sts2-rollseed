@@ -78,6 +78,29 @@ impl Dice {
         ((self.draw() as u128 * n as u128) >> 64) as usize
     }
 
+    /// Draw from a pool with at most two earlier items from the same bucket.
+    /// Remap the sampled rank past the removed positions in original order.
+    /// A collision never consumes a second draw.
+    pub fn excluding(&mut self, len: usize, bucket: usize, previous: &[(usize, usize)]) -> usize {
+        debug_assert!(previous.len() <= 2);
+        let (mut lower, mut higher) = (usize::MAX, usize::MAX);
+        let mut available = len;
+        for &(group, index) in previous {
+            if group == bucket {
+                available -= 1;
+                higher = if lower == usize::MAX {
+                    usize::MAX
+                } else {
+                    lower.max(index)
+                };
+                lower = lower.min(index);
+            }
+        }
+        let mut index = self.index(available);
+        index += usize::from(index >= lower);
+        index + usize::from(index >= higher)
+    }
+
     pub fn fraction(&mut self) -> f32 {
         (self.draw() >> 40) as f32 / 16_777_216.
     }
@@ -98,6 +121,32 @@ impl Dice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn removing_two_positions_keeps_order_and_rng_consumption() {
+        for size in 3..=16 {
+            for a in 0..size {
+                for b in 0..size {
+                    if a == b {
+                        continue;
+                    }
+                    let mut actual = Dice::new(17);
+                    let mut expected = Dice::new(17);
+                    for bucket in 0..3 {
+                        for other in 0..3 {
+                            let left: Vec<_> = (0..size)
+                                .filter(|&v| !(bucket == 1 && v == a || bucket == other && v == b))
+                                .collect();
+                            assert_eq!(
+                                actual.excluding(size, bucket, &[(1, a), (other, b)]),
+                                left[expected.index(left.len())]
+                            );
+                        }
+                    }
+                    assert_eq!(actual.draw(), expected.draw());
+                }
+            }
+        }
+    }
     #[test]
     fn vectors() {
         assert_eq!(normalize(" oi12 ").unwrap(), "0112");

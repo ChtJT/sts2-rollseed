@@ -230,6 +230,7 @@ fn compare_game_113_1_merchant() {
         choose(code, &mut party, picks);
         party.check().unwrap();
         let run = Run::new(code, &party);
+        let full = Run::new(code, &party);
         let mut hash = Sha256::new();
         let mut add = |v: &str| {
             hash.update(v.as_bytes());
@@ -237,6 +238,13 @@ fn compare_game_113_1_merchant() {
         };
         for i in 0..party.players.len() {
             let shop = run.merchant(i).unwrap();
+            // Compare the early-stopped shop shuffles with the materialized
+            // bag path as well as the independent installed-game digest.
+            full.bags(i);
+            assert_eq!(
+                shop.relics.map(|e| e.id),
+                full.merchant(i).unwrap().relics.map(|e| e.id)
+            );
             for item in shop.cards.iter().chain(&shop.relics).chain(&shop.potions) {
                 add(item.id);
                 add(&item.cost.to_string());

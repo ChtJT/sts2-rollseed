@@ -27,7 +27,7 @@ node scripts/check-history.cjs ./target/release/spirelens /path/to/game.run 3,1
 
 最后一条命令仅适用于 v0.113.1 的双人示例。命令只通过子进程标准输入向本地塔镜传递查询参数，输出统计、差异和跳过项。发现差异或无可比字段时退出码为 1，无法解析或执行时为 2。历史记录不要加入仓库。无 Node.js 时可以使用同一套浏览器核对逻辑。
 
-源代码包括 src、web、data、tests、examples、docs、scripts、Cargo.toml 和 Cargo.lock。网页和数据使用 include_str! 嵌入，更新后需重新编译。不要同步 target、.tools、.local、个人存档或 .git。不要把 SSH 地址或用户信息写进发布文件。
+源代码包括 src、web、data、tests、examples、docs、deploy、scripts、Cargo.toml、Cargo.lock 和 README.md。网页和数据使用 include_str! 嵌入，更新后需重新编译。不要同步 target、.tools、.local、个人存档或 .git。不要把 SSH 地址或用户信息写进发布文件。
 
 ## 原生构建
 

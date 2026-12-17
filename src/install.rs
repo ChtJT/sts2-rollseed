@@ -199,7 +199,8 @@ mod tests {
     }
     #[test]
     fn reads_nested_libraries_on_mac_and_windows() {
-        let file = "\t\"path\"\t\"/Volumes/External/SteamLibrary\"\n\t\"path\"\t\"D:\\\\Games\\\\Steam\"";
+        let file =
+            "\t\"path\"\t\"/Volumes/External/SteamLibrary\"\n\t\"path\"\t\"D:\\\\Games\\\\Steam\"";
         assert_eq!(
             pairs(file, "path").collect::<Vec<_>>(),
             ["/Volumes/External/SteamLibrary", r"D:\Games\Steam"]

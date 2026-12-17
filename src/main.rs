@@ -1,7 +1,8 @@
+mod service;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Request, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -13,7 +14,7 @@ use spirelens::{
     install,
     search::{Inspection, Plan, Request as Query, max_workers},
 };
-use std::{convert::Infallible, io::Write, process::Command};
+use std::{io::Write, process::Command};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -32,12 +33,17 @@ struct Select {
 }
 
 async fn catalog_json(
+    State(app): State<service::App>,
     query: Result<axum::extract::Query<Select>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let Ok(axum::extract::Query(query)) = query else {
         return bad("未提供该版本的规则，请选择可用版本。");
     };
-    let detected = install::detect();
+    let detected = if app.is_none() {
+        install::detect()
+    } else {
+        None
+    };
     let version = query
         .version
         .or_else(|| detected.as_ref().and_then(|d| d.matched))
@@ -47,43 +53,61 @@ async fn catalog_json(
         serde_json::from_str(include_str!("../data/zh.json")).expect("invalid translations");
     Json(json!({"version":version,"branch":release.branch,"build":release.build,
         "versions":catalog::RELEASES,"detected":detected,"workers":max_workers(),"data":version.data(),
+        "service":app.as_ref().map(|a| &a.limits),
         "detailed_rewards":version.detailed_rewards(),
         "names":names,"solo":catalog::options(false),"multi":catalog::options(true),"ancients":catalog::ANCIENTS})).into_response()
 }
-async fn inspect(body: Result<Json<Inspection>, JsonRejection>) -> Response {
+async fn inspect(
+    State(app): State<service::App>,
+    body: Result<Json<Inspection>, JsonRejection>,
+) -> Response {
     let query = match body {
         Ok(Json(v)) => v,
         Err(e) => return bad(e.body_text()),
     };
-    match query.inspect() {
+    match query.inspect_for_simulation(app.is_some_and(|s| s.limits.simulate_eight)) {
         Ok(v) => Json(v).into_response(),
         Err(e) => bad(e),
     }
 }
 
-async fn search(body: Result<Json<Query>, JsonRejection>) -> Response {
+async fn search(
+    State(app): State<service::App>,
+    body: Result<Json<Query>, JsonRejection>,
+) -> Response {
     let query = match body {
         Ok(Json(v)) => v,
         Err(e) => return bad(e.body_text()),
     };
-    let Ok(permit) = SEARCH.try_acquire() else {
-        return error(StatusCode::CONFLICT, "已有任务，请稍后再试。");
-    };
-    let plan = match Plan::new(query) {
-        Ok(v) => v,
-        Err(e) => return bad(e),
-    };
-    let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(2);
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        plan.execute(
-            |batch| {
-                let line = serde_json::to_string(&batch).expect("serializable progress");
-                tx.blocking_send(Ok(line + "\n")).is_ok()
-            },
-            || tx.is_closed(),
-        );
-    });
+    let (tx, rx) = mpsc::channel(2);
+    if let Some(service) = app {
+        let Some(permit) = service.reserve() else {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "同时筛选的房间已满，请稍后再试。",
+            );
+        };
+        let scan = match service.prepare(query) {
+            Ok(v) => v,
+            Err(e) => return bad(e),
+        };
+        tokio::spawn(service.run(permit, scan, tx));
+    } else {
+        let Ok(permit) = SEARCH.try_acquire() else {
+            return error(StatusCode::CONFLICT, "已有任务，请稍后再试。");
+        };
+        let plan = match Plan::new(query) {
+            Ok(v) => v,
+            Err(e) => return bad(e),
+        };
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            plan.execute(
+                |batch| tx.blocking_send(Ok(service::line(&batch))).is_ok(),
+                || tx.is_closed(),
+            );
+        });
+    }
     (
         [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
         Body::from_stream(ReceiverStream::new(rx)),
@@ -91,17 +115,14 @@ async fn search(body: Result<Json<Query>, JsonRejection>) -> Response {
         .into_response()
 }
 
-async fn local_only(req: Request, next: Next) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    let same_host = host.split(':').next() == Some("127.0.0.1");
+async fn check_site(State(app): State<service::App>, mut req: Request, next: Next) -> Response {
     let has_header = req.headers().get("x-spirelens").is_some_and(|v| v == "1");
-    if !same_host || (req.method() == axum::http::Method::POST && !has_header) {
-        return error(StatusCode::FORBIDDEN, "仅接受本地请求。");
+    if !service::allowed(&app, req.headers())
+        || (req.method() == axum::http::Method::POST && !has_header)
+    {
+        return error(StatusCode::FORBIDDEN, "请求站点或请求头不符合服务配置。");
     }
+    req.headers_mut().remove(service::PROXY_HEADER);
     let mut res = next.run(req).await;
     res.headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -112,7 +133,7 @@ async fn local_only(req: Request, next: Next) -> Response {
 fn asset(mime: &'static str, content: &'static str) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, mime)], content)
 }
-fn routes() -> Router {
+fn routes(app: service::App) -> Router {
     Router::new()
         .route(
             "/",
@@ -153,7 +174,8 @@ fn routes() -> Router {
         .route("/api/search", post(search))
         .route("/api/inspect", post(inspect))
         .layer(DefaultBodyLimit::max(65536))
-        .layer(middleware::from_fn(local_only))
+        .layer(middleware::from_fn_with_state(app.clone(), check_site))
+        .with_state(app)
 }
 
 fn browse(url: &str) {
@@ -177,8 +199,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut port = 52784u16;
     let mut open = true;
+    let mut options = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "serve" if options.is_none() => {
+                options = Some(service::Options::default());
+                open = false;
+            }
             "--no-browser" => open = false,
             "--port" => port = args.next().ok_or("请指定端口")?.parse()?,
             "detect" => {
@@ -220,19 +247,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "spirelens [--port 52784] [--no-browser]\nspirelens detect\nspirelens inspect <file.json>\nspirelens search <file.json>"
+                    "spirelens [--port 52784] [--no-browser]\nspirelens detect\nspirelens inspect <file.json>\nspirelens search <file.json>\nspirelens serve [--port 52784] [--origin https://seeds.example.com] [--bind PRIVATE_IPV4 --proxy-secret-file PATH] [--threads N] [--capacity N] [--max-budget N] [--max-results N]\nOnly for local load tests: serve --simulate-eight"
                 );
                 return Ok(());
             }
-            _ => return Err(format!("未知参数 {flag}").into()),
+            _ => match options.as_mut() {
+                Some(s) => s.parse(&flag, &mut args)?,
+                None => return Err(format!("未知参数 {flag}").into()),
+            },
         }
     }
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let app = options.map(service::Options::build).transpose()?;
+    let ip = app
+        .as_ref()
+        .map_or(std::net::Ipv4Addr::LOCALHOST, |s| s.bind);
+    let listener = tokio::net::TcpListener::bind((ip, port)).await?;
     let url = format!("http://{}", listener.local_addr()?);
     println!("塔镜 · SpireLens  {url}  |  Ctrl+C 退出");
     if open {
         browse(&url)
     }
-    axum::serve(listener, routes()).await?;
+    axum::serve(listener, routes(app)).await?;
     Ok(())
 }

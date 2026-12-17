@@ -1,0 +1,37 @@
+# Include in the http {} block of Nginx. Replace the hostname and certificate
+# paths. The per-IP limits here assume direct browser traffic, not a shared
+# application upstream or a CDN.
+limit_req_zone $binary_remote_addr zone=spire_search_rate:10m rate=3r/s;
+limit_conn_zone $binary_remote_addr zone=spire_search_slots:10m;
+
+server {
+    listen 443 ssl;
+    server_name seeds.example.com;
+    ssl_certificate /etc/ssl/spirelens/fullchain.pem;
+    ssl_certificate_key /etc/ssl/spirelens/privkey.pem;
+    client_max_body_size 64k;
+    client_body_timeout 15s;
+    send_timeout 30s;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_read_timeout 180s;
+    proxy_ignore_client_abort off;
+    gzip on;
+    gzip_types application/json application/x-ndjson;
+    gzip_comp_level 2;
+
+    location = /api/search {
+        limit_req zone=spire_search_rate burst=6 nodelay;
+        limit_req_status 429;
+        limit_conn spire_search_slots 4;
+        limit_conn_status 429;
+        proxy_pass http://127.0.0.1:52784;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:52784;
+    }
+}

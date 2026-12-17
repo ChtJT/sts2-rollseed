@@ -116,6 +116,17 @@ fn catalog_labels_and_pool_lengths() {
     for rel in RELEASES {
         let catalog = rel.version.data();
         assert_eq!(rel.card_unlocks, !catalog.card_unlocks.is_empty());
+        assert_eq!(rel.merchant, catalog.merchant.is_some());
+        if let Some(stock) = &catalog.merchant {
+            for pool in [&stock.solo, &stock.multi] {
+                for tier in ["Uncommon", "Rare"] {
+                    assert!(!pool[tier].is_empty());
+                    for id in &pool[tier] {
+                        assert!(zh[id].is_string(), "missing colorless card {id}");
+                    }
+                }
+            }
+        }
         for area in catalog.maps.values() {
             for item in area
                 .events
@@ -153,6 +164,23 @@ fn catalog_labels_and_pool_lengths() {
                     for n in 0..=3u8 {
                         p.card_unlocks = vec![n; people.len()];
                         p.check().unwrap();
+                        if let Some(stock) = &catalog.merchant {
+                            for t in TIERS {
+                                for kind in ["Attack", "Skill", "Power"] {
+                                    if t == "Common" && kind == "Power" {
+                                        continue;
+                                    }
+                                    let len = p.cards(0)[t]
+                                        .iter()
+                                        .filter(|id| stock.types[*id] == kind)
+                                        .count();
+                                    assert!(
+                                        len >= if kind == "Power" { 1 } else { 2 },
+                                        "not enough {t} {kind} for {hero}, progress {n}"
+                                    );
+                                }
+                            }
+                        }
                         // Packs always contain three cards, but e.g. Silent
                         // does not unlock one card of each rarity per pack.
                         let mut missing: Vec<_> = catalog.card_unlocks[hero][n as usize..]
