@@ -1,0 +1,11 @@
+{
+  "party":{"players":["Ironclad"],"ascension":10},
+  "filter":{"kind":"all","children":[
+    {"kind":"card","value":"Anger","from":1,"to":3},
+    {"kind":"not","children":[{"kind":"boss","act":3,"value":"QueenBoss"}]},
+    {"kind":"shop","value":"MembershipCard","from":1,"to":3}
+  ]},
+  "limit":5,
+  "budget":50000,
+  "start":"000000000000"
+}

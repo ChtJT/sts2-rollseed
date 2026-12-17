@@ -1,0 +1,19 @@
+{
+  "party": { "players": ["Ironclad", "Silent", "Silent"], "ascension": 0 },
+  "start": "CX79FHSKHB1L",
+  "limit": 5,
+  "budget": 100000,
+  "filter": {
+    "kind": "all",
+    "children": [
+      {"kind":"map", "value":"Overgrowth"},
+      {"kind":"opening", "who":-1, "value":"silken_tress"},
+      {"kind":"players", "min":2, "children":[
+        {"kind":"any", "children":[
+          {"kind":"opening", "value":"small_capsule"},
+          {"kind":"opening", "value":"golden_pearl"}
+        ]}
+      ]}
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Starts a prebuilt executable by SSH. No local build and no public listener.
+set -eu
+host=${1:?Pass the SSH alias for the development host}
+port=${2:-52784}
+case "$port" in ''|*[!0-9]*) echo 'Invalid port' >&2; exit 1;; esac
+if [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then exit 1; fi
+echo "http://127.0.0.1:$port"
+exec ssh -t -o ExitOnForwardFailure=yes -L "127.0.0.1:$port:127.0.0.1:$port" "$host" \
+    "cd ~/sts2-seed && exec ./target/release/spirelens --no-browser --port $port"

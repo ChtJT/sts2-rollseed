@@ -1,0 +1,191 @@
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Request, rejection::JsonRejection},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use spirelens::{
+    catalog::{self, DATA},
+    search::{Inspection, Plan, Request as Query, max_workers},
+};
+use std::{convert::Infallible, io::Write, process::Command};
+use tokio::sync::{Semaphore, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+
+static SEARCH: Semaphore = Semaphore::const_new(1);
+fn error(status: StatusCode, message: impl ToString) -> Response {
+    (status, Json(json!({"error":message.to_string()}))).into_response()
+}
+fn bad(message: impl ToString) -> Response {
+    error(StatusCode::BAD_REQUEST, message)
+}
+
+fn catalog_json() -> Value {
+    let names: Value =
+        serde_json::from_str(include_str!("../data/zh.json")).expect("invalid translations");
+    json!({"version":catalog::VERSION,"workers":max_workers(),"data":&*DATA,
+        "names":names,"solo":catalog::options(false),"multi":catalog::options(true),"ancients":catalog::ANCIENTS})
+}
+async fn inspect(body: Result<Json<Inspection>, JsonRejection>) -> Response {
+    let query = match body {
+        Ok(Json(v)) => v,
+        Err(e) => return bad(e.body_text()),
+    };
+    match query.inspect() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn search(body: Result<Json<Query>, JsonRejection>) -> Response {
+    let query = match body {
+        Ok(Json(v)) => v,
+        Err(e) => return bad(e.body_text()),
+    };
+    let Ok(permit) = SEARCH.try_acquire() else {
+        return error(StatusCode::CONFLICT, "已有任务，请稍后再试。");
+    };
+    let plan = match Plan::new(query) {
+        Ok(v) => v,
+        Err(e) => return bad(e),
+    };
+    let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(2);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        plan.execute(
+            |batch| {
+                let line = serde_json::to_string(&batch).expect("serializable progress");
+                tx.blocking_send(Ok(line + "\n")).is_ok()
+            },
+            || tx.is_closed(),
+        );
+    });
+    (
+        [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        Body::from_stream(ReceiverStream::new(rx)),
+    )
+        .into_response()
+}
+
+async fn local_only(req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let same_host = host.split(':').next() == Some("127.0.0.1");
+    let has_header = req.headers().get("x-spirelens").is_some_and(|v| v == "1");
+    if !same_host || (req.method() == axum::http::Method::POST && !has_header) {
+        return error(StatusCode::FORBIDDEN, "仅接受本地请求。");
+    }
+    let mut res = next.run(req).await;
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    res.headers_mut().insert(header::CONTENT_SECURITY_POLICY,
+        "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'".parse().unwrap());
+    res
+}
+fn asset(mime: &'static str, content: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, mime)], content)
+}
+fn routes() -> Router {
+    Router::new()
+        .route(
+            "/",
+            get(|| async {
+                asset(
+                    "text/html; charset=utf-8",
+                    include_str!("../web/index.html"),
+                )
+            }),
+        )
+        .route(
+            "/style.css",
+            get(|| async { asset("text/css; charset=utf-8", include_str!("../web/style.css")) }),
+        )
+        .route(
+            "/app.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/app.js"),
+                )
+            }),
+        )
+        .route(
+            "/tower.svg",
+            get(|| async { asset("image/svg+xml", include_str!("../web/tower.svg")) }),
+        )
+        .route("/api/catalog", get(|| async { Json(catalog_json()) }))
+        .route("/api/search", post(search))
+        .route("/api/inspect", post(inspect))
+        .layer(DefaultBodyLimit::max(65536))
+        .layer(middleware::from_fn(local_only))
+}
+
+fn browse(url: &str) {
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = Command::new("rundll32.exe");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = Command::new("xdg-open");
+    if command.arg(url).spawn().is_err() {
+        eprintln!("请在浏览器中手动打开上述网址。")
+    }
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let mut port = 52784u16;
+    let mut open = true;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--no-browser" => open = false,
+            "--port" => port = args.next().ok_or("请指定端口")?.parse()?,
+            "inspect" | "search" => {
+                let file = std::fs::read(args.next().ok_or("请指定 JSON 文件")?)?;
+                if flag == "inspect" {
+                    let input: Inspection = serde_json::from_slice(&file)?;
+                    println!("{}", input.inspect()?);
+                } else {
+                    let plan = Plan::new(serde_json::from_slice(&file)?)?;
+                    let stdout = std::io::stdout();
+                    let mut output = stdout.lock();
+                    plan.execute(
+                        |progress| {
+                            writeln!(output, "{}", serde_json::to_string(&progress).unwrap())
+                                .is_ok()
+                        },
+                        || false,
+                    );
+                }
+                return Ok(());
+            }
+            "--help" | "-h" => {
+                println!(
+                    "spirelens [--port 52784] [--no-browser]\nspirelens inspect <file.json>\nspirelens search <file.json>"
+                );
+                return Ok(());
+            }
+            _ => return Err(format!("未知参数 {flag}").into()),
+        }
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    println!("塔镜 · SpireLens  {url}  |  Ctrl+C 退出");
+    if open {
+        browse(&url)
+    }
+    axum::serve(listener, routes()).await?;
+    Ok(())
+}

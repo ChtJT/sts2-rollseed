@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark"><meta name="theme-color" content="#0b0f16">
+<title>塔镜 · SpireLens</title>
+<link rel="icon" href="data:,"><link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header><div class="bar">
+<div class="brand"><svg width="30" height="34" viewBox="0 0 38 42" fill="none" aria-hidden="true"><path d="M19 1 36 11v20L19 41 2 31V11Z" stroke="currentColor" stroke-width="1.8"/><path d="m19 6 3 12 5 2-3 2 2 6 6 2-13 6-13-6 6-2 2-6-3-2 5-2Z" fill="currentColor"/><path d="M19 22v10" stroke="#0b0f16" stroke-width="2"/></svg><span>塔镜 <small>SpireLens</small></span></div>
+<nav id="nav" aria-label="页面"><button data-page="search" class="on">筛选种子</button><button data-page="inspect">单种分析</button><button data-page="saved">收藏夹 <b id="savedCount"></b></button></nav>
+<div class="right"><span id="version" title="仅支持该游戏版本"></span><button id="help" class="icon" aria-label="使用说明">?</button></div>
+</div></header>
+<main>
+<div class="title"><div><h1 id="title">筛选种子</h1><p id="subtitle">设置队伍和目标，寻找同一局内满足条件的种子。</p></div>
+<div id="presets"><button id="loadPreset">我的预设</button><button id="savePreset">保存预设</button></div></div>
+<div id="workspace">
+<section id="controls">
+<article><div class="heading"><h2>队伍配置</h2><small>原版 · 全解锁</small></div>
+<div class="config"><div><label>玩家人数</label><div class="segments" id="size" role="group" aria-label="玩家人数"></div></div>
+<div><label for="level">进阶等级</label><select id="level"></select></div></div>
+<div id="party"></div>
+<details id="picks"><summary>指定开局领取 <span id="picksText">可选</span></summary><div id="choices"></div>
+<p>选择领取后，会要求对应席位出现该遗物，并按领取后的随机数计算战斗奖励。涅奥骨骰仅支持查询出现。</p></details></article>
+<article id="conditions"><div class="heading"><h2>筛选条件</h2><span class="tools"><small id="nodeCount"></small><button id="reset" class="text">重置</button></span></div>
+<div id="tree"></div>
+</article>
+<article id="settings">
+<details><summary>搜索设置 <span id="settingsText"></span></summary>
+<div class="settings"><label>目标数量<input id="limit" type="number" value="10" min="1" max="200" inputmode="numeric"></label>
+<label>扫描上限<input id="budget" type="number" value="100000" min="1" max="100000000" inputmode="numeric"></label>
+<label>CPU 线程<select id="workers"></select></label></div>
+<label>起始种子<input id="start" placeholder="留空随机生成 · 12 位" maxlength="12" autocomplete="off" spellcheck="false"></label></details>
+</article>
+<article id="single" hidden><label>种子码<input id="code" placeholder="输入 1–12 位种子码" maxlength="12" autocomplete="off" spellcheck="false"></label>
+<p class="hint">右侧会按当前条件逐条解释该种子是否命中。</p></article>
+<div class="actions"><button id="go" class="primary">开始筛选</button><button id="resume" hidden>继续搜索</button></div>
+<p class="hint" id="hint">所有计算均在本机完成，无需启动游戏。<button id="assume" class="text">计算前提</button></p>
+</section>
+<section id="output" aria-live="polite"></section>
+</div>
+<section id="library" hidden></section>
+</main>
+<dialog id="modal"><div class="heading"><h2 id="dialogTitle"></h2><button id="close" class="icon" aria-label="关闭">×</button></div><div id="body"></div></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>
