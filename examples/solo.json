@@ -1,5 +1,5 @@
 {
-  "party":{"players":["Ironclad"],"ascension":10},
+  "party":{"version":"0.111.1", "players":["Ironclad"],"ascension":10},
   "filter":{"kind":"all","children":[
     {"kind":"card","value":"Anger","from":1,"to":3},
     {"kind":"not","children":[{"kind":"boss","act":3,"value":"QueenBoss"}]},

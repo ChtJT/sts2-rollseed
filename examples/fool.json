@@ -1,0 +1,17 @@
+{
+  "party": {
+    "version": "0.115.0",
+    "players": ["Fool", "Fool"],
+    "ascension": 1
+  },
+  "filter": {
+    "kind": "all",
+    "children": [
+      {"kind": "opening", "value": "silken_tress", "who": -1},
+      {"kind": "card", "value": "TwinShot", "from": 1, "to": 3}
+    ]
+  },
+  "budget": 100000,
+  "limit": 3,
+  "start": "000000000000"
+}

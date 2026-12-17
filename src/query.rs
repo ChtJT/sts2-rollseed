@@ -11,8 +11,13 @@ pub enum Kind {
     Not,
     Players,
     Opening,
+    Capsule,
     Card,
     Potion,
+    Gold,
+    ShopCard,
+    ShopPotion,
+    ShopRelic,
     Shop,
     Relic,
     Map,
@@ -50,12 +55,71 @@ pub struct Rule {
     pub tier: String,
     #[serde(default = "one")]
     pub min: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_price: Option<u16>,
+    #[serde(default)]
+    pub on_sale: bool,
     #[serde(default)]
     pub children: Vec<Rule>,
 }
 impl Rule {
     fn personal(&self) -> bool {
-        matches!(self.kind, Opening | Card | Potion | Shop | Relic)
+        matches!(
+            self.kind,
+            Opening
+                | Capsule
+                | Card
+                | Potion
+                | Gold
+                | Shop
+                | Relic
+                | ShopCard
+                | ShopPotion
+                | ShopRelic
+        )
+    }
+
+    fn shop_item_possible(&self, p: &Party, seat: usize) -> bool {
+        let data = p.version.data();
+        let Some(stock) = &data.merchant else {
+            return false;
+        };
+        let deck = &data.roster[&p.players[seat]];
+        let id = &self.value;
+        let overlaps = |a, b| self.from <= b && self.to >= a;
+        match self.kind {
+            ShopRelic => {
+                (self.to == 3 && deck.bags["Shop"].contains(id))
+                    || (self.from <= 2
+                        && !stock.excluded.contains(id)
+                        && TIERS.iter().any(|&t| deck.bags[t].contains(id)))
+            }
+            ShopPotion => deck.potions.values().any(|pool| pool.contains(id)),
+            ShopCard => {
+                let neutral = if p.multi() { &stock.multi } else { &stock.solo };
+                if !self.on_sale
+                    && ((overlaps(6, 6) && neutral["Uncommon"].contains(id))
+                        || (overlaps(7, 7) && neutral["Rare"].contains(id)))
+                {
+                    return true;
+                }
+                let Some(kind) = stock.types.get(id) else {
+                    return false;
+                };
+                let valid_slot = match kind.as_str() {
+                    "Attack" => overlaps(1, 2),
+                    "Skill" => overlaps(3, 4),
+                    "Power" => overlaps(5, 5),
+                    _ => false,
+                };
+                valid_slot
+                    && p.cards(seat).iter().any(|(tier, pool)| {
+                        (tier != "Rare" || p.ascension < 7 || p.shop_after != Some(0))
+                            && pool.contains(id)
+                    })
+            }
+            _ => false,
+        }
     }
 
     fn regions(&self) -> &'static [&'static str] {
@@ -66,8 +130,8 @@ impl Rule {
         }
     }
 
-    fn in_region(&self, name: &str) -> bool {
-        let region = &DATA.maps[name];
+    fn in_region(&self, data: &Catalog, name: &str) -> bool {
+        let region = &data.maps[name];
         match self.kind {
             Map => self.value == name,
             Boss => region.boss.contains(&self.value),
@@ -86,30 +150,61 @@ impl Rule {
         let id = self.value.as_str();
         match self.kind {
             Opening => options(party.multi()).contains(&id),
-            Potion => matches!(id, "yes" | "no"),
-            Card | Shop | Relic => party.players.iter().enumerate().any(|(i, h)| {
-                if self.who > 0 && self.who as usize != i + 1 {
-                    return false;
+            ShopCard | ShopPotion | ShopRelic => {
+                let mut seats = 0..party.players.len();
+                match self.who {
+                    -1 => seats.all(|i| self.shop_item_possible(party, i)),
+                    0 => seats.any(|i| self.shop_item_possible(party, i)),
+                    n => self.shop_item_possible(party, n as usize - 1),
                 }
-                let d = &DATA.roster[h];
-                if self.kind == Card {
-                    let pools = if party.multi() { &d.multi } else { &d.solo };
-                    pools.values().any(|v| v.contains(&self.value))
+            }
+            Gold => {
+                let range = if party.ascension >= 3 {
+                    7..=15
                 } else {
-                    let tier = if self.kind == Shop {
-                        "Shop"
+                    10..=20
+                };
+                party.version.detailed_rewards() && range.into_iter().any(|n| n.to_string() == id)
+            }
+            Potion if matches!(id, "yes" | "no") => true,
+            Card | Shop | Relic | Capsule | Potion => {
+                party.players.iter().enumerate().any(|(i, h)| {
+                    if self.who > 0 && self.who as usize != i + 1 {
+                        return false;
+                    }
+                    let d = &party.version.data().roster[h];
+                    if self.kind == Capsule {
+                        party.version.detailed_rewards()
+                            && TIERS.iter().any(|&t| d.bags[t].contains(&self.value))
+                    } else if self.kind == Potion {
+                        d.potions.values().any(|v| v.contains(&self.value))
+                    } else if self.kind == Card {
+                        let pools = party.cards(i);
+                        pools.values().any(|v| v.contains(&self.value))
                     } else {
-                        self.tier.as_str()
-                    };
-                    d.bags[tier].contains(&self.value)
-                }
-            }),
+                        let tier = if self.kind == Shop {
+                            "Shop"
+                        } else {
+                            self.tier.as_str()
+                        };
+                        d.bags[tier].contains(&self.value)
+                    }
+                })
+            }
             Map => matches!(id, "Overgrowth" | "Underdocks"),
-            Boss | Elite | Enemy | Event => self.regions().iter().any(|name| self.in_region(name)),
+            Boss | Elite | Enemy | Event => self
+                .regions()
+                .iter()
+                .any(|name| self.in_region(party.version.data(), name)),
             Ancient => ANCIENTS[self.act - 1].contains(&id),
             Chest => {
-                DATA.shared.values().any(|v| v.contains(&self.value))
-                    && (self.act != 3 || !DATA.late.contains(&self.value))
+                party
+                    .version
+                    .data()
+                    .shared
+                    .values()
+                    .any(|v| v.contains(&self.value))
+                    && (self.act != 3 || !party.version.data().late.contains(&self.value))
             }
             _ => false,
         }
@@ -132,6 +227,14 @@ impl Rule {
         *nodes += 1;
         if *nodes > 100 || depth > 10 {
             return Err("条件最多 100 项、10 层。".into());
+        }
+        if self.on_sale && self.kind != ShopCard {
+            return Err("仅首店卡牌可以指定打折。".into());
+        }
+        if self.max_price.is_some_and(|n| {
+            !(1..=999).contains(&n) || !matches!(self.kind, ShopCard | ShopRelic | ShopPotion)
+        }) {
+            return Err("最高标价仅适用于首店商品，可填 1–999。".into());
         }
         let n = p.players.len();
         if matches!(self.kind, All | Any | Not | Players) {
@@ -167,10 +270,26 @@ impl Rule {
             return Err("幕数或遗物稀有度无效。".into());
         }
         let max = match self.kind {
-            Card | Potion => 3,
-            Shop => 26,
-            Relic => DATA.roster[&p.players[0]].bags[&self.tier].len(),
-            Event => [30, 27, 24][self.act - 1],
+            Card | Potion | Gold | ShopPotion | ShopRelic => 3,
+            ShopCard => 7,
+            Shop | Relic => {
+                let tier = if self.kind == Shop {
+                    "Shop"
+                } else {
+                    &self.tier
+                };
+                p.players
+                    .iter()
+                    .map(|h| p.version.data().roster[h].bags[tier].len())
+                    .min()
+                    .unwrap()
+            }
+            Event => self
+                .regions()
+                .iter()
+                .map(|&name| p.version.data().maps[name].events.len() - 1)
+                .max()
+                .unwrap(),
             Enemy => (if p.multi() { 15 } else { 16 }) - self.act,
             Elite => 15,
             _ => 1,
@@ -181,21 +300,33 @@ impl Rule {
         if !self.has_value(p) {
             return Err(format!("当前队伍或幕数不支持「{}」。", self.value));
         }
-        if required && matches!(self.kind, Card | Shop | Relic) {
+        if required && matches!(self.kind, Card | Shop | Relic | Capsule | Potion) {
             let mut possible = 0;
             for (i, hero) in p.players.iter().enumerate() {
                 if self.who > 0 && self.who as usize != i + 1 {
                     continue;
                 }
-                let deck = &DATA.roster[hero];
+                let deck = &p.version.data().roster[hero];
                 let allowed = match self.kind {
                     Card => {
-                        let cards = if p.multi() { &deck.multi } else { &deck.solo };
-                        let earliest = if p.ascension >= 7 { 3 } else { 2 };
+                        let cards = p.cards(i);
+                        let wheel_possible = p.version.detailed_rewards()
+                            && matches!(p.pick(i), "large_capsule" | "small_capsule");
+                        let earliest: usize = if p.ascension >= 7 { 3 } else { 2 };
+                        let earliest = if wheel_possible {
+                            earliest.div_ceil(2)
+                        } else {
+                            earliest
+                        };
                         cards["Common"].contains(&self.value)
                             || cards["Uncommon"].contains(&self.value)
                             || (self.to >= earliest && cards["Rare"].contains(&self.value))
                     }
+                    Potion => {
+                        matches!(self.value.as_str(), "yes" | "no")
+                            || deck.potions.values().any(|v| v.contains(&self.value))
+                    }
+                    Capsule => TIERS.iter().any(|&t| deck.bags[t].contains(&self.value)),
                     Shop => deck.bags["Shop"].contains(&self.value),
                     _ => deck.bags[&self.tier].contains(&self.value),
                 };
@@ -224,9 +355,10 @@ impl Rule {
         match self.kind {
             Map => 0,
             Opening => 1,
-            Card | Potion => 2,
+            Card | Potion | Gold => 2,
             Chest => 3,
-            Shop | Relic => 4,
+            Shop | Relic | Capsule => 4,
+            ShopCard | ShopPotion | ShopRelic => 6,
             All | Any | Players | Not => self.children.iter().map(Self::cost).min().unwrap_or(5),
             _ => 5,
         }
@@ -251,7 +383,7 @@ impl Rule {
             self.children
                 .iter()
                 .filter(|c| c.kind == Map || c.act == 1)
-                .all(|c| c.in_region(m))
+                .all(|c| c.in_region(p.version.data(), m))
         }) {
             return Err("第一幕区域、首领或遭遇条件互相冲突。".into());
         }
@@ -340,15 +472,40 @@ impl Rule {
     fn player(&self, r: &Run<'_>, i: usize) -> bool {
         match self.kind {
             Opening => r.offer(i).contains(&self.value.as_str()),
+            Capsule => r.capsule(i).contains(&self.value.as_str()),
+            ShopCard | ShopPotion | ShopRelic => {
+                let Some(stock) = r.merchant(i) else {
+                    return false;
+                };
+                let items = match self.kind {
+                    ShopCard => stock.cards.as_slice(),
+                    ShopRelic => stock.relics.as_slice(),
+                    _ => stock.potions.as_slice(),
+                };
+                items[self.from - 1..self.to].iter().any(|a| {
+                    a.id == self.value
+                        && (!self.on_sale || a.sale)
+                        && self.max_price.is_none_or(|price| a.cost <= price)
+                })
+            }
             Shop => self.window(&r.bags(i)["Shop"]),
             Relic => self.window(&r.bags(i)[self.tier.as_str()]),
-            Card | Potion => r.fights(i)[self.from - 1..self.to].iter().any(|b| {
-                if self.kind == Card {
-                    b.cards.contains(&self.value.as_str())
-                } else {
-                    b.potion == (self.value == "yes")
-                }
-            }),
+            Card | Potion | Gold => {
+                let id = self.value.as_str();
+                r.fights(i)[self.from - 1..self.to]
+                    .iter()
+                    .any(|b| match self.kind {
+                        Card => {
+                            b.cards.contains(&id) || b.extra_cards.is_some_and(|v| v.contains(&id))
+                        }
+                        Gold => b.gold.is_some_and(|n| id.parse::<u8>() == Ok(n)),
+                        _ => match id {
+                            "yes" => b.potion,
+                            "no" => !b.potion,
+                            _ => b.potion_id == Some(id),
+                        },
+                    })
+            }
             _ => false,
         }
     }

@@ -1,5 +1,5 @@
 {
-  "party": { "players": ["Ironclad", "Silent", "Silent"], "ascension": 0 },
+  "party": { "version":"0.111.1", "players": ["Ironclad", "Silent", "Silent"], "ascension": 0 },
   "start": "CX79FHSKHB1L",
   "limit": 5,
   "budget": 100000,

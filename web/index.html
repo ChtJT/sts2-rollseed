@@ -5,25 +5,35 @@
 <meta name="color-scheme" content="dark"><meta name="theme-color" content="#0b0f16">
 <title>塔镜 · SpireLens</title>
 <link rel="icon" href="data:,"><link rel="stylesheet" href="style.css">
+<script src="history.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
 <header><div class="bar">
 <div class="brand"><svg width="30" height="34" viewBox="0 0 38 42" fill="none" aria-hidden="true"><path d="M19 1 36 11v20L19 41 2 31V11Z" stroke="currentColor" stroke-width="1.8"/><path d="m19 6 3 12 5 2-3 2 2 6 6 2-13 6-13-6 6-2 2-6-3-2 5-2Z" fill="currentColor"/><path d="M19 22v10" stroke="#0b0f16" stroke-width="2"/></svg><span>塔镜 <small>SpireLens</small></span></div>
 <nav id="nav" aria-label="页面"><button data-page="search" class="on">筛选种子</button><button data-page="inspect">单种分析</button><button data-page="saved">收藏夹 <b id="savedCount"></b></button></nav>
-<div class="right"><span id="version" title="仅支持该游戏版本"></span><button id="help" class="icon" aria-label="使用说明">?</button></div>
+<div class="right"><button id="version" class="ver" aria-haspopup="dialog" title="选择游戏规则版本"><small>原版</small><b id="verNum">…</b><span id="verTag"></span><i aria-hidden="true">▾</i></button><button id="help" class="icon" aria-label="使用说明">?</button></div>
 </div></header>
 <main>
-<div class="title"><div><h1 id="title">筛选种子</h1><p id="subtitle">设置队伍和目标，寻找同一局内满足条件的种子。</p></div>
+<div class="title"><div><h1 id="title">筛选种子</h1><p id="subtitle">设置队伍和目标，寻找同一局内满足条件的种子。</p><p id="verline" class="verline"></p></div>
 <div id="presets"><button id="loadPreset">我的预设</button><button id="savePreset">保存预设</button></div></div>
 <div id="workspace">
 <section id="controls">
-<article><div class="heading"><h2>队伍配置</h2><small>原版 · 全解锁</small></div>
+<article><div class="heading"><h2>队伍配置</h2><small id="partyModel">原版 · 全解锁</small></div>
 <div class="config"><div><label>玩家人数</label><div class="segments" id="size" role="group" aria-label="玩家人数"></div></div>
 <div><label for="level">进阶等级</label><select id="level"></select></div></div>
 <div id="party"></div>
+<details id="unlocks" hidden><summary>角色卡牌解锁 <span id="unlocksText"></span></summary>
+<p>按各席位实际解锁的卡牌组数设置。只影响普通战和首店角色卡池，其余内容仍按全解锁计算。</p>
+<div id="cardGroups"></div></details>
 <details id="picks"><summary>指定开局领取 <span id="picksText">可选</span></summary><div id="choices"></div>
-<p>选择领取后，会要求对应席位出现该遗物，并按领取后的随机数计算战斗奖励。涅奥骨骰仅支持查询出现。</p></details></article>
+<p>指定领取后，会要求对应席位出现该遗物，并计算领取后的战斗奖励。涅奥骨骰仅支持查询出现。</p>
+<p id="capsuleNote" class="warn" hidden>此版本尚未模拟扭蛋开出的额外遗物效果，领取后的卡牌或药水可能有偏差。</p></details>
+<details id="merchantTiming" hidden><summary>第一家商店 <span id="merchantText"></span></summary>
+<label class="pick"><span>进店前普通战</span><select id="shopAfter">
+<option value="0">0 场（初始状态）</option><option value="1">连续 1 场</option>
+<option value="2">连续 2 场</option><option value="3">连续 3 场</option></select></label>
+<p>预测第一幕首家普通商店，默认先打 1 场普通战。精英、事件、其他奖励和额外折扣都可能改变库存或价格。</p></details></article>
 <article id="conditions"><div class="heading"><h2>筛选条件</h2><span class="tools"><small id="nodeCount"></small><button id="reset" class="text">重置</button></span></div>
 <div id="tree"></div>
 </article>
@@ -35,9 +45,9 @@
 <label>起始种子<input id="start" placeholder="留空随机生成 · 12 位" maxlength="12" autocomplete="off" spellcheck="false"></label></details>
 </article>
 <article id="single" hidden><label>种子码<input id="code" placeholder="输入 1–12 位种子码" maxlength="12" autocomplete="off" spellcheck="false"></label>
-<p class="hint">右侧会按当前条件逐条解释该种子是否命中。</p></article>
+<p class="hint">下方提供实战核对，也可直接分析种子。</p><button id="checkHistory">用 .run 记录核对实战</button></article>
 <div class="actions"><button id="go" class="primary">开始筛选</button><button id="resume" hidden>继续搜索</button></div>
-<p class="hint" id="hint">所有计算均在本机完成，无需启动游戏。<button id="assume" class="text">计算前提</button></p>
+<p class="hint" id="hint">无需启动游戏，计算由塔镜服务完成。<button id="assume" class="text">计算前提</button></p>
 </section>
 <section id="output" aria-live="polite"></section>
 </div>

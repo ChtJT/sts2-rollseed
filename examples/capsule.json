@@ -1,0 +1,20 @@
+{
+  "party": {
+    "version": "0.113.1",
+    "players": ["Fool"],
+    "ascension": 3,
+    "picks": ["large_capsule"]
+  },
+  "start": "C0100000006V",
+  "budget": 100000,
+  "limit": 1,
+  "filter": {
+    "kind": "all",
+    "children": [
+      {"kind":"capsule", "value":"PrayerWheel"},
+      {"kind":"card", "value":"WahHammer"},
+      {"kind":"gold", "value":"12"},
+      {"kind":"potion", "value":"FairyInABottle", "from":3, "to":3}
+    ]
+  }
+}

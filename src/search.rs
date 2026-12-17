@@ -37,6 +37,7 @@ pub struct Request {
 
 #[derive(Serialize, Debug)]
 pub struct Progress {
+    pub version: crate::catalog::Version,
     pub start: String,
     pub next: String,
     pub scanned: usize,
@@ -123,6 +124,7 @@ impl Plan {
         let mut last = 0;
         let start = self.base.string(0);
         if !emit(Progress {
+            version: q.party.version,
             start: start.clone(),
             next: start.clone(),
             scanned,
@@ -166,6 +168,7 @@ impl Plan {
             if done || milliseconds - last >= 120 || results.len() >= 10 {
                 last = milliseconds;
                 if !emit(Progress {
+                    version: q.party.version,
                     start: start.clone(),
                     next: self.base.string(scanned),
                     scanned,

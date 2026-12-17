@@ -1,4 +1,5 @@
 use crate::catalog::*;
+use crate::merchant::{self, Inventory};
 use crate::rng::{Dice, hash};
 use serde::Serialize;
 use std::{cell::OnceCell, collections::BTreeMap};
@@ -7,7 +8,18 @@ type Id = &'static str;
 pub type Bags = BTreeMap<Id, Vec<Id>>;
 pub type Offer = [Id; 3];
 
-fn opening(personal: u64, multi: bool) -> Offer {
+// In the beta builds each shuffle owns a child stream. Even shuffling
+// a singleton (e.g. Darv) advances the parent by one draw.
+fn shuffle<T>(version: Version, rng: &mut Dice, items: &mut [T]) {
+    if version.split_shuffle() {
+        Dice::new(rng.draw()).shuffle(items);
+    } else {
+        rng.shuffle(items);
+    }
+}
+
+fn opening(personal: u64, party: &Party) -> Offer {
+    let multi = party.multi();
     let mut rng = Dice::stream(personal, "NEOW");
     let curse = CURSES[rng.index(if multi { 9 } else { 10 })];
     let mut pool = [""; 16];
@@ -25,14 +37,33 @@ fn opening(personal: u64, multi: bool) -> Offer {
             len += 1;
         }
     }
-    rng.shuffle(&mut pool[..len]);
+    shuffle(party.version, &mut rng, &mut pool[..len]);
     [pool[0], pool[1], curse]
 }
 
 #[derive(Serialize, Debug)]
 pub struct Battle {
     pub potion: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub potion_id: Option<Id>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gold: Option<u8>,
     pub cards: [Id; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_cards: Option<[Id; 3]>,
+    #[serde(skip)]
+    pub(crate) rarity_after: f32,
+}
+
+pub(crate) fn potion_tier(rng: &mut Dice) -> Id {
+    let roll = rng.fraction();
+    if roll < 0.10 {
+        "Rare"
+    } else if roll < 0.35 {
+        "Uncommon"
+    } else {
+        "Common"
+    }
 }
 
 fn reward_cost(pick: &str, hero: &str) -> usize {
@@ -51,14 +82,13 @@ fn reward_cost(pick: &str, hero: &str) -> usize {
 
 // Three consecutive ordinary encounters. Each prior card in a bundle is removed
 // before the next index is sampled. Upgrade rolls consume draws even in Act 1.
-fn rewards(personal: u64, party: &Party, seat: usize) -> [Battle; 3] {
+fn rewards(personal: u64, party: &Party, seat: usize, granted: &[Id]) -> [Battle; 3] {
     let hero = &party.players[seat];
-    let deck = &DATA.roster[hero];
-    let pool = if party.multi() {
-        &deck.multi
-    } else {
-        &deck.solo
-    };
+    let pool = party.cards(seat);
+    let detailed = party.version.detailed_rewards();
+    let statue = granted.contains(&"WhiteBeastStatue");
+    let wheel = granted.contains(&"PrayerWheel");
+    let aubergine = granted.contains(&"AmethystAubergine");
     let mut rng = Dice::stream(personal, "rewards");
     rng.skip(reward_cost(party.pick(seat), hero));
     let (base, step) = if party.ascension >= 7 {
@@ -69,52 +99,91 @@ fn rewards(personal: u64, party: &Party, seat: usize) -> [Battle; 3] {
     let mut pity = -0.05_f32;
     let mut chance = 0.4_f32;
     std::array::from_fn(|_| {
-        let potion = rng.fraction() < chance;
-        chance += if potion { -0.1 } else { 0.1 };
-        rng.skip(if potion { 3 } else { 1 });
-        let mut cards = [""; 3];
-        for k in 0..3 {
-            let roll = rng.fraction();
-            let rare = base + pity;
-            let tier = if roll < rare {
-                "Rare"
-            } else if roll < rare + 0.37 {
-                "Uncommon"
-            } else {
-                "Common"
-            };
-            pity = if tier == "Rare" { -0.05 } else { pity + step };
-            let allowed = pool[tier]
-                .iter()
-                .map(String::as_str)
-                .filter(|id| !cards[..k].contains(id));
-            let index = rng.index(allowed.clone().count());
-            let chosen = allowed.into_iter().nth(index).expect("empty reward pool");
-            cards[k] = chosen;
-            rng.draw();
+        // White Beast Statue skips the drop roll. A fixed gold payout still
+        // consumes the normal gold draw. Potion type follows gold.
+        let potion = statue || rng.fraction() < chance;
+        if !statue {
+            chance += if potion { -0.1 } else { 0.1 };
         }
-        Battle { potion, cards }
+        let amount = if party.ascension >= 3 {
+            7 + rng.index(9)
+        } else {
+            10 + rng.index(11)
+        };
+        let gold = detailed.then_some(if aubergine { 15 } else { amount as u8 });
+        let potion_id = if potion && detailed {
+            let tier = potion_tier(&mut rng);
+            let options = &party.version.data().roster[hero].potions[tier];
+            Some(options[rng.index(options.len())].as_str())
+        } else {
+            if potion {
+                rng.skip(2);
+            }
+            None
+        };
+        // Prayer Wheel offers two independently deduplicated bundles. Rarity
+        // progress carries across both bundles and the next encounter.
+        let mut bundle = || {
+            let mut cards = [""; 3];
+            for k in 0..3 {
+                let roll = rng.fraction();
+                let rare = base + pity;
+                let tier = if roll < rare {
+                    "Rare"
+                } else if roll < rare + 0.37 {
+                    "Uncommon"
+                } else {
+                    "Common"
+                };
+                pity = if tier == "Rare" { -0.05 } else { pity + step };
+                let allowed = pool[tier]
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| !cards[..k].contains(id));
+                let index = rng.index(allowed.clone().count());
+                let chosen = allowed.into_iter().nth(index).expect("empty reward pool");
+                cards[k] = chosen;
+                rng.draw();
+            }
+            cards
+        };
+        Battle {
+            potion,
+            potion_id,
+            gold,
+            cards: bundle(),
+            extra_cards: wheel.then(bundle),
+            rarity_after: pity,
+        }
     })
 }
 
-fn shuffled(rng: &mut Dice, pool: &'static [String]) -> Vec<Id> {
+fn shuffled(version: Version, rng: &mut Dice, pool: &'static [String]) -> Vec<Id> {
     let mut ids: Vec<_> = pool.iter().map(String::as_str).collect();
-    rng.shuffle(&mut ids);
+    shuffle(version, rng, &mut ids);
     ids
 }
 
-// Fully unlocked standard rules, main 0.111.1 only. In this build the shared
-// shuffle costs 112 draws and every personal bag costs 31+25+37+25 draws.
-fn upfront(seed: u64, players: usize) -> Dice {
+// Standard, fully unlocked game. Six shared rarity queues precede four
+// personal queues per seat. On main the costs are the sums of (length - 1).
+fn upfront(seed: u64, players: usize, version: Version) -> Dice {
     let mut rng = Dice::stream(seed, "up_front");
-    rng.skip(112 + 118 * players);
+    rng.skip(if version.split_shuffle() {
+        6 + 4 * players
+    } else {
+        112 + 118 * players
+    });
     rng
 }
 fn inventory(seed: u64, party: &Party, seat: usize) -> Bags {
-    let mut rng = upfront(seed, seat);
+    let mut rng = upfront(seed, seat, party.version);
     let mut result = Bags::new();
     for tier in ["Uncommon", "Common", "Rare", "Shop"] {
-        let mut order = shuffled(&mut rng, &DATA.roster[&party.players[seat]].bags[tier]);
+        let mut order = shuffled(
+            party.version,
+            &mut rng,
+            &party.version.data().roster[&party.players[seat]].bags[tier],
+        );
         if tier == "Shop" {
             order.reverse();
         }
@@ -123,35 +192,45 @@ fn inventory(seed: u64, party: &Party, seat: usize) -> Bags {
     result
 }
 
-fn chests(seed: u64, players: usize) -> [Vec<Id>; 3] {
+pub(crate) fn relic_tier(rng: &mut Dice) -> usize {
+    let roll = rng.fraction();
+    if roll < 0.5 {
+        0
+    } else if roll < 0.83 {
+        1
+    } else {
+        2
+    }
+}
+
+fn chests(seed: u64, party: &Party) -> [Vec<Id>; 3] {
+    let data = party.version.data();
     let mut setup = Dice::stream(seed, "up_front");
     let mut rolls = Dice::stream(seed, "treasure_room_relics");
-    let mut stock =
-        ["Uncommon", "Common", "Rare"].map(|k| shuffled(&mut setup, &DATA.shared[k]).into_iter());
+    let mut stock = ["Uncommon", "Common", "Rare"]
+        .map(|k| shuffled(party.version, &mut setup, &data.shared[k]).into_iter());
     std::array::from_fn(|i| {
-        (0..players)
+        // Even an uncontested beta award shuffles the remaining choices.
+        if i > 0 && party.version.split_shuffle() {
+            rolls.draw();
+        }
+        (0..party.players.len())
             .map(|_| {
-                let r = rolls.fraction();
-                let tier = if r < 0.5 {
-                    1
-                } else if r < 0.83 {
-                    0
-                } else {
-                    2
-                };
+                // Stock is shuffled in Uncommon, Common, Rare order.
+                let tier = [1, 0, 2][relic_tier(&mut rolls)];
                 stock[tier]
-                    .find(|id| i != 2 || !DATA.late.iter().any(|v| v.as_str() == *id))
+                    .find(|id| i != 2 || !data.late.iter().any(|v| v.as_str() == *id))
                     .expect("empty treasure pool")
             })
             .collect()
     })
 }
 
-fn clashes(prev: Id, next: Id) -> bool {
+fn clashes(data: &Catalog, prev: Id, next: Id) -> bool {
     if prev == next {
         return true;
     }
-    match (DATA.tags.get(prev), DATA.tags.get(next)) {
+    match (data.tags.get(prev), data.tags.get(next)) {
         (Some(a), Some(b)) => a.iter().any(|t| b.contains(t)),
         _ => false,
     }
@@ -159,7 +238,13 @@ fn clashes(prev: Id, next: Id) -> bool {
 
 // Reject repeated tags without removing the rejected candidate. When every
 // remaining entry conflicts, the first draw is used rather than retrying.
-fn encounters(rng: &mut Dice, target: &mut Vec<Id>, group: &'static [String], count: usize) {
+fn encounters(
+    data: &Catalog,
+    rng: &mut Dice,
+    target: &mut Vec<Id>,
+    group: &'static [String],
+    count: usize,
+) {
     let mut bag = Vec::<Id>::with_capacity(group.len());
     for _ in 0..count {
         if bag.is_empty() {
@@ -167,10 +252,10 @@ fn encounters(rng: &mut Dice, target: &mut Vec<Id>, group: &'static [String], co
         }
         let mut index = rng.index(bag.len());
         if let Some(&prev) = target.last()
-            && clashes(prev, bag[index])
-            && bag.iter().any(|x| !clashes(prev, x))
+            && clashes(data, prev, bag[index])
+            && bag.iter().any(|x| !clashes(data, prev, x))
         {
-            while clashes(prev, bag[index]) {
+            while clashes(data, prev, bag[index]) {
                 index = rng.index(bag.len());
             }
         }
@@ -193,22 +278,32 @@ fn first(seed: u64) -> Id {
 }
 
 fn world(seed: u64, party: &Party) -> [Act; 3] {
-    let mut rng = upfront(seed, party.players.len());
+    let data = party.version.data();
+    let mut rng = upfront(seed, party.players.len(), party.version);
+    if party.version.split_shuffle() {
+        rng.draw(); // shuffle the single shared ancient before distribution
+    }
     let second = rng.index(2) == 1;
     let third = rng.index(2) == 1 && !second;
     let maps = [first(seed), "Hive", "Glory"];
     std::array::from_fn(|i| {
         let map = maps[i];
-        let region = &DATA.maps[map];
-        let mut events = shuffled(&mut rng, &region.events);
+        let region = &data.maps[map];
+        let mut events = shuffled(party.version, &mut rng, &region.events);
         events.remove(0); // The ancient room consumes the initial position.
         let total = if party.multi() { 14 } else { 15 };
         let weak = if i == 0 { 3 } else { 2 };
         let mut enemies = Vec::with_capacity(total - i);
-        encounters(&mut rng, &mut enemies, &region.weak, weak);
-        encounters(&mut rng, &mut enemies, &region.normal, total - i - weak);
+        encounters(data, &mut rng, &mut enemies, &region.weak, weak);
+        encounters(
+            data,
+            &mut rng,
+            &mut enemies,
+            &region.normal,
+            total - i - weak,
+        );
         let mut elites = Vec::with_capacity(15);
-        encounters(&mut rng, &mut elites, &region.elite, 15);
+        encounters(data, &mut rng, &mut elites, &region.elite, 15);
         let first = &region.boss[rng.index(region.boss.len())];
         let mut bosses = vec![first.as_str()];
         let ancient = ANCIENTS[i][rng.index([1, 3 + second as usize, 3 + third as usize][i])];
@@ -242,8 +337,10 @@ pub struct Run<'a> {
     seed: u64,
     pub party: &'a Party,
     offers: [OnceCell<Offer>; 4],
+    capsules: [OnceCell<Vec<Id>>; 4],
     battles: [OnceCell<[Battle; 3]>; 4],
     inventories: [OnceCell<Bags>; 4],
+    shops: [OnceCell<Inventory>; 4],
     acts: OnceCell<[Act; 3]>,
     chests: OnceCell<[Vec<Id>; 3]>,
 }
@@ -255,8 +352,10 @@ impl<'a> Run<'a> {
             seed: hash(code),
             party,
             offers: Default::default(),
+            capsules: Default::default(),
             battles: Default::default(),
             inventories: Default::default(),
+            shops: Default::default(),
             acts: OnceCell::new(),
             chests: OnceCell::new(),
         }
@@ -268,17 +367,57 @@ impl<'a> Run<'a> {
         self.acts.get_or_init(|| world(self.seed, self.party))
     }
     pub fn chests(&self) -> &[Vec<Id>; 3] {
-        self.chests
-            .get_or_init(|| chests(self.seed, self.party.players.len()))
+        self.chests.get_or_init(|| chests(self.seed, self.party))
     }
     pub fn offer(&self, i: usize) -> &Offer {
-        self.offers[i].get_or_init(|| opening(self.seed.wrapping_add(i as u64), self.party.multi()))
+        self.offers[i].get_or_init(|| opening(self.seed.wrapping_add(i as u64), self.party))
     }
     pub fn fights(&self, i: usize) -> &[Battle; 3] {
-        self.battles[i].get_or_init(|| rewards(self.seed.wrapping_add(i as u64), self.party, i))
+        self.battles[i].get_or_init(|| {
+            let actual = match self.party.pick(i) {
+                "small_capsule" | "large_capsule" => self.capsule(i),
+                _ => &[],
+            };
+            rewards(self.seed.wrapping_add(i as u64), self.party, i, actual)
+        })
+    }
+    /// Preview only. Observing an offered capsule must never advance the
+    /// actual reward stream or consume the player's initial relic bag.
+    pub fn capsule(&self, i: usize) -> &[Id] {
+        if !self.party.version.detailed_rewards() {
+            return &[];
+        }
+        self.capsules[i].get_or_init(|| {
+            let offer = self.offer(i);
+            let count = if offer.contains(&"large_capsule") {
+                2
+            } else if offer.contains(&"small_capsule") {
+                1
+            } else {
+                return Vec::new();
+            };
+            let mut rng = Dice::stream(self.seed.wrapping_add(i as u64), "rewards");
+            let mut taken = [0; 3];
+            let bags = self.bags(i);
+            (0..count)
+                .map(|_| {
+                    let tier = relic_tier(&mut rng);
+                    let id = bags[TIERS[tier]][taken[tier]];
+                    taken[tier] += 1;
+                    id
+                })
+                .collect()
+        })
     }
     pub fn bags(&self, i: usize) -> &Bags {
         self.inventories[i].get_or_init(|| inventory(self.seed, self.party, i))
+    }
+    pub fn merchant(&self, i: usize) -> Option<&Inventory> {
+        let pools = self.party.version.data().merchant.as_ref()?;
+        Some(
+            self.shops[i]
+                .get_or_init(|| merchant::first(self, i, self.seed.wrapping_add(i as u64), pools)),
+        )
     }
     pub fn can_pick(&self) -> bool {
         self.party
@@ -295,12 +434,19 @@ impl<'a> Run<'a> {
             .iter()
             .enumerate()
             .map(|(i, hero)| {
-                json!({
+                let mut player = json!({
                     "hero":hero,"pick":self.party.pick(i),"offer":self.offer(i),
                     "fights":self.fights(i),"bags":self.bags(i)
-                })
+                });
+                if self.party.version.detailed_rewards() {
+                    player["capsule"] = json!(self.capsule(i));
+                }
+                if let Some(shop) = self.merchant(i) {
+                    player["merchant"] = json!(shop);
+                }
+                player
             })
             .collect();
-        json!({"seed":self.code,"players":players,"acts":self.acts(),"chests":self.chests()})
+        json!({"version":self.party.version,"seed":self.code,"players":players,"acts":self.acts(),"chests":self.chests()})
     }
 }

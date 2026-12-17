@@ -32,7 +32,10 @@ const store = {
 const clone = o => JSON.parse(JSON.stringify(o));
 
 /* ───────── 常量 ───────── */
-const HEROES = { Ironclad: '铁甲战士', Silent: '静默猎手', Defect: '故障机器人', Regent: '储君', Necrobinder: '亡灵契约师' };
+const HEROES = { Ironclad: '铁甲战士', Silent: '静默猎手', Defect: '故障机器人', Regent: '储君', Necrobinder: '亡灵契约师', Fool: '愚者' };
+const BRANCH = { public: '主线', 'public-beta': 'Beta' };
+// 版本切换功能上线前的旧收藏、草稿只可能来自该主线版本，仅用于迁移旧数据。
+const LEGACY_VERSION = '0.111.1';
 const TIER = { Common: '普通', Uncommon: '罕见', Rare: '稀有', Shop: '商店' };
 const ALPHABET = '0123456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 const EXAMPLE = 'CX79FHSKHB1L';
@@ -45,39 +48,46 @@ const GROUPS = {
 // max(rule, party) 给出位置上限；1 表示无需位置。
 const KINDS = {
   opening: { label: '开局遗物', personal: true, max: () => 1 },
+  capsule: { label: '开局扭蛋内容', personal: true, max: () => 1 },
   card: { label: '战斗卡牌奖励', personal: true, max: () => 3, unit: '场战斗' },
   potion: { label: '战斗药水掉落', personal: true, max: () => 3, unit: '场战斗' },
-  shop: { label: '商店第 3 栏遗物', personal: true, max: () => 26, unit: '位（序列）' },
-  relic: { label: '遗物袋顺序', personal: true, tier: true, max: r => bagLength(r.tier), unit: '位' },
+  gold: { label: '战斗金币奖励', personal: true, max: () => 3, unit: '场战斗' },
+  shopcard: { label: '首店卡牌', personal: true, market: 'cards', max: () => 7, unit: '栏' },
+  shoprelic: { label: '首店遗物', personal: true, market: 'relics', max: () => 3, unit: '栏' },
+  shoppotion: { label: '首店药水', personal: true, market: 'potions', max: () => 3, unit: '栏' },
+  shop: { label: '商店第 3 栏遗物', personal: true, max: r => bagLength('Shop', r), unit: '位（序列）' },
+  relic: { label: '遗物袋顺序', personal: true, tier: true, max: r => bagLength(r.tier, r), unit: '位' },
   map: { label: '第一幕地图', max: () => 1 },
   boss: { label: '首领', act: true, max: () => 1 },
   ancient: { label: '先古之民', act: true, max: () => 1 },
-  event: { label: '事件队列', act: true, max: r => [30, 27, 24][r.act - 1], unit: '位' },
-  elite: { label: '精英战', act: true, max: () => 15, unit: '场' },
-  enemy: { label: '普通战', act: true, max: (r, p) => (p.players.length > 1 ? [14, 13, 12] : [15, 14, 13])[r.act - 1], unit: '场' },
+  event: { label: '事件队列', act: true, max: r => eventMax(r.act), unit: '位' },
+  elite: { label: '精英战', act: true, max: r => limit('elite', r.act, null) ?? 15, unit: '场' },
+  enemy: { label: '普通战', act: true, max: (r, p) => limit('enemy', r.act, p) ?? (p.players.length > 1 ? [14, 13, 12] : [15, 14, 13])[r.act - 1], unit: '场' },
   chest: { label: '宝箱遗物', act: true, max: () => 1 }
 };
 const PERSONAL = Object.keys(KINDS).filter(k => KINDS[k].personal);
 const NOTES = [
-  ['单一版本', '仅模拟原版 0.111.1，其他版本结果不保证。'],
-  ['全解锁', '假设全部角色、卡牌、遗物均已解锁，且全部地图已发现（第一幕可为密林或暗港）。'],
+  ['解锁进度', '默认全部内容已解锁、各幕已发现。角色卡牌解锁设置会调整对应席位的普通战和首店角色卡池。'],
   ['事件队列', '事件按本幕抽取顺序给出，不保证对应第几个问号房间必出。'],
-  ['普通战', '普通战序列假设连续进行、中途无其他因素干扰。'],
+  ['普通战', '只预测开局后前三场连续普通战的奖励。卡牌展示次序、附魔与升级状态不参与核对。'],
   ['宝箱', '宝箱遗物未扣除其他途径额外领取的遗物。'],
-  ['商店', '只预测商店第 3 栏遗物的出现序列，不代表全店库存。'],
-  ['多人', '候选出现不代表能同时领取；领取顺序、投票与共享变牌均未模拟。']
+  ['多人', '候选出现不代表能同时领取。领取顺序、投票与共享变牌均未模拟。']
 ];
 
 /* ───────── 状态 ───────── */
 let cat = null;
+const meta = { versions: [], detected: null, branch: '' }; // 来自运行塔镜服务的那台电脑
 const S = {
   page: 'search',
+  version: '',
+  savedFilter: false,
   party: { players: ['Ironclad', 'Silent', 'Silent'], ascension: 0, picks: ['', '', ''] },
   tree: null,
   settings: { limit: 10, budget: 100000, workers: 0, start: '' },
   code: EXAMPLE,
   run: null,        // 当前或上一次搜索
   inspected: null,  // 单种分析结果
+  switching: false,
   inspecting: false
 };
 let controller = null;
@@ -92,33 +102,115 @@ function name(id) {
   if (id === 'yes') return '掉落药水';
   if (id === 'no') return '不掉药水';
   const base = String(id).split('.')[0];
-  return HEROES[base] || cat?.names?.[base] || cat?.names?.[id] || base;
+  if (HEROES[base]) return cat?.names?.[base] || HEROES[base];
+  return cat?.names?.[base] || cat?.names?.[id] || base;
 }
 const seatName = (i, party = S.party) => `P${i + 1} ${name(party.players[i])}`;
 const multi = (p = S.party) => p.players.length > 1;
-const heroes = () => Object.keys(HEROES).filter(k => cat.data.roster[k]).concat(Object.keys(cat.data.roster).filter(k => !HEROES[k]));
+function heroes() {
+  const listed = Array.isArray(cat.roster) ? cat.roster : Object.keys(HEROES).concat(Object.keys(cat.data.roster).filter(k => !HEROES[k]));
+  return uniq(listed).filter(k => Object.hasOwn(cat.data.roster, k));
+}
 const openings = (p = S.party) => (multi(p) ? cat.multi : cat.solo).slice();
-function bagLength(tier) { return cat.data.roster[S.party.players[0]]?.bags?.[tier]?.length || 1; }
-function regions(act) { return act === 1 ? ['Overgrowth', 'Underdocks'] : act === 2 ? ['Hive'] : ['Glory']; }
 const uniq = a => [...new Set(a)];
-const byName = (a, b) => name(a).localeCompare(name(b), 'zh-CN');
+// 遗物袋长度按版本数据计算；未指定席位时取队伍中最短的袋子，保证每位玩家都有该位置。
+function bagLength(tier, r) {
+  const seats = r && r.who > 0 ? [S.party.players[r.who - 1]] : S.party.players;
+  const lens = seats.map(x => cat.data.roster[x]?.bags?.[tier]?.length || 0);
+  return Math.max(1, Math.min(...lens));
+}
+function regions(act) {
+  const names = Array.isArray(cat?.data?.acts?.[act - 1]) ? cat.data.acts[act - 1] : act === 1 ? ['Overgrowth', 'Underdocks'] : act === 2 ? ['Hive'] : ['Glory'];
+  return names.filter(m => cat?.data?.maps?.[m]);
+}
+// 事件队列首项被先古房间占用，长度 = 本幕最长事件池 − 1（0.111.1 为 30/27/24）。
+function eventMax(act) {
+  const fixed = limit('event', act, null);
+  if (fixed != null) return fixed;
+  const lens = regions(act).map(m => cat.data.maps[m].events?.length || 0);
+  return Math.max(1, Math.max(0, ...lens) - 1);
+}
+// 服务端可选提供 limits 覆盖：{event:[..], elite:[..], enemy:{solo:[..],multi:[..]}}
+function limit(kind, act, party) {
+  const l = cat?.limits?.[kind];
+  if (!l) return null;
+  const arr = Array.isArray(l) ? l : party ? l[party.players.length > 1 ? 'multi' : 'solo'] : null;
+  const v = Array.isArray(arr) ? arr[act - 1] : null;
+  return Number.isInteger(v) && v > 0 ? v : null;
+}
+const kindSupported = k => !Array.isArray(cat?.kinds) || cat.kinds.includes(k);
+const collator = new Intl.Collator('zh-CN');
+const byName = (a, b) => collator.compare(name(a), name(b));
+
+function merchantChoices(rule, bound) {
+  const merchant = cat.data.merchant;
+  if (!merchant) return [];
+  const p = S.party;
+  const groups = new Map();
+  const slots = p.players.map((hero, i) => ({ hero, i })).filter(({ i }) => bound || rule.who <= 0 || rule.who === i + 1);
+  const overlaps = (start, end) => rule.from <= end && rule.to >= start;
+  function add(label, values) {
+    if (!groups.has(label)) groups.set(label, new Map());
+    const ids = groups.get(label);
+    for (const id of new Set(values)) ids.set(id, (ids.get(id) || 0) + 1);
+  }
+  for (const { hero, i } of slots) {
+    const deck = cat.data.roster[hero];
+    if (!deck) continue;
+    if (rule.kind === 'shopcard') {
+      const pool = ['Common', 'Uncommon', 'Rare'].flatMap(t =>
+        t === 'Rare' && p.shop_after === 0 && p.ascension >= 7 ? [] : allowedCards(p, i, t));
+      for (const [a, b, type, title] of [[1,2,'Attack','攻击'],[3,4,'Skill','技能'],[5,5,'Power','能力']])
+        if (overlaps(a,b)) add(title, pool.filter(id => merchant.types[id] === type));
+      const neutral = multi(p) ? merchant.multi : merchant.solo;
+      if (!rule.on_sale && overlaps(6,6)) add('罕见无色', neutral.Uncommon);
+      if (!rule.on_sale && overlaps(7,7)) add('稀有无色', neutral.Rare);
+    } else if (rule.kind === 'shoprelic') {
+      if (overlaps(1,2)) for (const t of ['Common', 'Uncommon', 'Rare'])
+        add(TIER[t] + '遗物', deck.bags[t].filter(id => !merchant.excluded.includes(id)));
+      if (overlaps(3,3)) add('商店遗物', deck.bags.Shop);
+    } else for (const [t, items] of Object.entries(deck.potions)) add(TIER[t] + '药水', items);
+  }
+  return Array.from(groups, ([label, counts]) => ({
+    label, items: [...counts].filter(([, n]) => bound || rule.who !== -1 || n === slots.length).map(([id]) => id).sort(byName)
+  }));
+}
 
 // 返回 [{label, items:[id]}]
 function choiceGroups(rule, bound) {
+  if (!kindSupported(rule.kind)) return [];
+  if (KINDS[rule.kind].market) return merchantChoices(rule, bound);
   const p = S.party;
   const seats = p.players.filter((_, i) => bound || rule.who <= 0 || rule.who === i + 1);
   const decks = uniq(seats).map(x => cat.data.roster[x]).filter(Boolean);
   const maps = regions(rule.act).map(m => cat.data.maps[m]).filter(Boolean);
   const flat = (label, items) => [{ label, items: uniq(items).sort(byName) }];
+  const byRarity = (pool, label) => ['Common', 'Uncommon', 'Rare'].map(t => {
+    const allowed = decks.map(d => d[pool]?.[t] || []);
+    const all = uniq(allowed.flat());
+    const items = rule.who === -1 && !bound ? all.filter(id => allowed.every(row => row.includes(id))) : all;
+    return { label: TIER[t] + label, items: items.sort(byName) };
+  });
   switch (rule.kind) {
     case 'opening': return flat('开局遗物', openings());
-    case 'card': return ['Common', 'Uncommon', 'Rare'].map(t => ({ label: TIER[t] + '卡牌', items: uniq(decks.flatMap(d => (multi() ? d.multi : d.solo)[t] || [])).sort(byName) }));
+    case 'capsule': return cat.detailed_rewards ? byRarity('bags', '遗物') : [];
+    case 'card': return ['Common', 'Uncommon', 'Rare'].map(t => {
+      const bySeat = p.players.map((_, i) => allowedCards(p, i, t));
+      const pool = rule.who > 0 && !bound ? (bySeat[rule.who - 1] || []) : bySeat.flat();
+      const ids = rule.who === -1 && !bound ? pool.filter(card => bySeat.every(row => row.includes(card))) : pool;
+      return { label: TIER[t] + '卡牌', items: uniq(ids).sort(byName) };
+    });
     case 'relic': return flat(TIER[rule.tier] + '遗物', decks.flatMap(d => d.bags[rule.tier] || []));
     case 'shop': return flat('商店遗物', decks.flatMap(d => d.bags.Shop || []));
-    case 'potion': return [{ label: '药水', items: ['yes', 'no'] }];
-    case 'map': return [{ label: '第一幕', items: ['Overgrowth', 'Underdocks'] }];
+    case 'potion': return [{ label: '是否掉落', items: ['yes', 'no'] }, ...byRarity('potions', '药水')];
+    case 'gold': {
+      if (!cat.detailed_rewards) return [];
+      const [min, max] = p.ascension >= 3 ? [7, 15] : [10, 20];
+      return [{ label: '单场金币数', items: Array.from({ length: max - min + 1 }, (_, i) => String(min + i)) }];
+    }
+    case 'map': return [{ label: '第一幕', items: regions(1) }];
     case 'boss': return flat('首领', maps.flatMap(m => m.boss));
-    case 'ancient': return [{ label: '先古之民', items: cat.ancients[rule.act - 1].slice() }];
+    case 'ancient': return [{ label: '先古之民', items: (cat.ancients?.[rule.act - 1] || []).slice() }];
     case 'event': return flat('事件', maps.flatMap(m => m.events));
     case 'elite': return flat('精英', maps.flatMap(m => m.elite));
     case 'enemy': return [{ label: '弱敌（开头几场）', items: uniq(maps.flatMap(m => m.weak)).sort(byName) }, { label: '普通敌人', items: uniq(maps.flatMap(m => m.normal)).sort(byName) }];
@@ -130,10 +222,18 @@ function choiceGroups(rule, bound) {
   return [];
 }
 const choices = (rule, bound) => choiceGroups(rule, bound).flatMap(g => g.items);
+// 该版本是否有这类条件的数据（任一幕有候选即可）。
+function kindAvailable(kind, rule, bound) {
+  if (KINDS[kind].market) return !!cat.data.merchant;
+  const acts = KINDS[kind].act ? [1, 2, 3] : [1];
+  return acts.some(act => choices({ ...rule, kind, act, who: 0, tier: rule.tier || 'Common' }, bound).length > 0);
+}
 
 /* ───────── 条件树：校验、序列化、描述 ───────── */
 function normalizeLeaf(r, bound) {
   const k = KINDS[r.kind];
+  if (!k.market) delete r.max_price;
+  if (r.kind !== 'shopcard') delete r.on_sale;
   if (!k.act) r.act = 1;
   if (!k.tier) r.tier = 'Common';
   if (!k.personal || bound) r.who = 0;
@@ -167,14 +267,23 @@ function issues(root) {
     if (n.who > seats) add(n, '对应的席位已不在队伍中。');
     const max = k.max(n, S.party);
     if (n.from < 1 || n.to > max || n.from > n.to) add(n, `位置范围应在 1–${max} 之间。`);
-    if (!choices(n, bound).includes(n.value)) add(n, '当前队伍或幕数不支持该选项，请重新选择。');
+    const list = choices(n, bound);
+    if (n.kind === 'shopcard' && cat.data.merchant && n.on_sale && n.from >= 6)
+      add(n, '打折卡只会出现在第 1–5 栏。请修改范围或取消「只看打折卡」。');
+    else if (!list.length && kindAvailable(n.kind, n, bound))
+      add(n, '所选玩家在这个范围内没有共同的候选项。请调整席位或位置。');
+    else if (!list.length) add(n, `当前版本 ${S.version} 没有该类条件的数据，已禁用。`);
+    else if (!list.includes(n.value)) add(n, '当前条件下无法选择此目标。请检查版本、队伍、位置和筛选范围。');
   });
   if (countNodes(root) > 100) add(root, '条件不能超过 100 项。');
   return out;
 }
 function serialize(n) {
   if (GROUPS[n.kind]) return { kind: n.kind, children: n.children.map(serialize), min: n.kind === 'players' ? n.min : 1 };
-  return { kind: n.kind, value: n.value, who: n.who, act: n.act, from: n.from, to: n.to, tier: n.tier };
+  const result = { kind: n.kind, value: n.value, who: n.who, act: n.act, from: n.from, to: n.to, tier: n.tier };
+  if (KINDS[n.kind].market && n.max_price) result.max_price = n.max_price;
+  if (n.kind === 'shopcard' && n.on_sale) result.on_sale = true;
+  return result;
 }
 function rangeText(r) {
   const k = KINDS[r.kind];
@@ -194,10 +303,16 @@ function describe(n, bound = false) {
     return `${GROUPS[n.kind].label}以下 ${n.children.length} 项`;
   }
   const who = whoText(n, bound), v = name(n.value), act = `第 ${n.act} 幕`, range = rangeText(n);
+  if (KINDS[n.kind].market) {
+    const cost = n.max_price ? '，不超过 ' + n.max_price + ' 金币' : '';
+    return who + '的' + KINDS[n.kind].label + range + '有' + (n.on_sale ? '打折的' : '') + '「' + v + '」' + cost;
+  }
   switch (n.kind) {
     case 'opening': return `${who}的涅奥开局可选「${v}」`;
+    case 'capsule': return `${who}的开局扭蛋能开出「${v}」。要计算领取后的奖励，请指定领取扭蛋。`;
     case 'card': return `${who}在${range}的卡牌奖励中见到「${v}」`;
-    case 'potion': return `${who}在${range}中${n.value === 'yes' ? '至少一场掉落药水' : '至少一场不掉药水'}`;
+    case 'potion': return `${who}在${range}中至少一场${n.value === 'yes' ? '掉落药水' : n.value === 'no' ? '不掉药水' : '掉落「' + v + '」'}`;
+    case 'gold': return `${who}在${range}中至少一场获得 ${v} 金币`;
     case 'shop': return `${who}的商店第 3 栏遗物序列${range}含「${v}」`;
     case 'relic': return `${who}的${TIER[n.tier]}遗物袋${range}含「${v}」`;
     case 'map': return `第一幕为「${v}」`;
@@ -214,12 +329,28 @@ function describe(n, bound = false) {
 /* ───────── 本地判定（用于命中解释） ───────── */
 function seatMatch(r, s, i) {
   const p = s.players[i], a = s.acts?.[r.act - 1];
+  const market = KINDS[r.kind].market;
+  if (market) {
+    const slot = (p.merchant?.[market] || []).findIndex((item, j) => j + 1 >= r.from && j + 1 <= r.to &&
+      item.id === r.value && (!r.on_sale || item.sale) && (!r.max_price || item.cost <= r.max_price));
+    return slot + 1;
+  }
   // 精英、普通战可重复出现：从起点开始查找，取范围内第一次出现。
   const inRange = arr => { const k = (arr || []).indexOf(r.value, r.from - 1); return k >= 0 && k < r.to ? k + 1 : 0; };
-  const fights = () => { for (let k = r.from - 1; k < r.to; k++) { const f = p.fights?.[k]; if (!f) continue; if (r.kind === 'card' ? f.cards.includes(r.value) : f.potion === (r.value === 'yes')) return k + 1; } return 0; };
+  const fights = () => {
+    for (let k = r.from - 1; k < r.to; k++) {
+      const f = p.fights?.[k];
+      if (!f) continue;
+      if (r.kind === 'card' && (f.cards.includes(r.value) || f.extra_cards?.includes(r.value))) return k + 1;
+      if (r.kind === 'gold' && f.gold === Number(r.value)) return k + 1;
+      if (r.kind === 'potion' && (r.value === 'yes' ? f.potion : r.value === 'no' ? !f.potion : f.potion_id === r.value)) return k + 1;
+    }
+    return 0;
+  };
   switch (r.kind) {
     case 'opening': return p.offer.includes(r.value) ? 1 : 0;
-    case 'card': case 'potion': return fights();
+    case 'capsule': return p.capsule?.includes(r.value) ? 1 : 0;
+    case 'card': case 'potion': case 'gold': return fights();
     case 'shop': return inRange(p.bags?.Shop);
     case 'relic': return inRange(p.bags?.[r.tier]);
     case 'map': return s.acts[0].map === r.value ? 1 : 0;
@@ -239,11 +370,7 @@ function evaluate(n, s, seat = -1, bound = false) {
     if (n.kind === 'players') {
       const per = [...Array(seats).keys()].map(i => n.children.map(c => evaluate(c, s, i, true)));
       const hit = per.map((r, i) => r.every(x => x.ok) ? i : -1).filter(i => i >= 0);
-      const children = n.children.map((c, j) => {
-        const first = per.findIndex(r => r[j].ok);
-        return { ...per[Math.max(first, 0)][j], ok: first >= 0, seats: per.map((r, i) => r[j].ok ? i : -1).filter(i => i >= 0) };
-      });
-      return { ok: hit.length >= n.min, seats: hit, children };
+      return { ok: hit.length >= n.min, seats: hit, per };
     }
     const children = n.children.map(c => evaluate(c, s, seat, bound));
     const ok = n.kind === 'all' ? children.every(c => c.ok) : n.kind === 'any' ? children.some(c => c.ok) : !children[0]?.ok;
@@ -254,9 +381,32 @@ function evaluate(n, s, seat = -1, bound = false) {
   const list = [...Array(seats).keys()].filter(i => n.who <= 0 || n.who === i + 1);
   const hits = list.filter(i => seatMatch(n, s, i));
   const ok = n.who === -1 ? hits.length === seats : hits.length > 0;
-  return { ok, seats: hits };
+  return { ok, seats: hits, pos: hits.length === 1 ? seatMatch(n, s, hits[0]) : 0 };
 }
-function targetIds(root) { const ids = new Set(); if (root) walk(root, n => { if (n.value) ids.add(n.value); }); return ids; }
+// The same ID can appear in a shop, on another seat or after the requested
+// encounter. Use the actual query scope for each highlighted result.
+function highlights(root, run) {
+  const byId = new Map();
+  function collect(rule, seats = null, excluded = false) {
+    if (!rule) return;
+    if (rule.children) {
+      if (rule.kind === 'players') seats = evaluateSafe(rule, run)?.seats || [];
+      for (const child of rule.children) collect(child, seats, excluded !== (rule.kind === 'not'));
+    } else if (!excluded) {
+      if (!byId.has(rule.value)) byId.set(rule.value, []);
+      byId.get(rule.value).push({ rule, seats });
+    }
+  }
+  collect(root);
+  // index is the zero-based player or act. Positions in the UI start at 1.
+  return (kind, id, index, position = 1, tier) => (byId.get(id) || []).some(({ rule, seats }) => {
+    if (rule.kind !== kind || position < rule.from || position > rule.to) return false;
+    if (kind === 'relic' && rule.tier !== tier) return false;
+    if (!KINDS[kind].personal) return index + 1 === rule.act;
+    if (seats ? !seats.includes(index) : rule.who > 0 && rule.who !== index + 1) return false;
+    return !KINDS[kind].market || seatMatch(rule, run, index) === position;
+  });
+}
 
 /* ───────── API ───────── */
 const POST = { 'X-SpireLens': '1', 'Content-Type': 'application/json' };
@@ -278,8 +428,51 @@ function normalizeSeed(text, exact) {
   if (exact && s.length !== 12) throw new Error('批量搜索起点需为 12 位种子，短种子请使用单种分析。');
   return s;
 }
-const partyBody = (p = S.party) => ({ players: p.players.slice(), ascension: p.ascension, picks: p.picks.slice() });
-
+function levels(p) { return p.players.map((_, i) => p.card_unlocks?.[i] ?? 3); }
+function unlockLabel(p) {
+  return p.card_unlocks?.some(n => n < 3) ? '角色卡组数 ' + levels(p).map((n,i) => 'P' + (i+1) + ' ' + n + '/3').join('、') : '全解锁';
+}
+function setUnlocks(p, groups) {
+  if (groups.some(n => n !== 3)) p.card_unlocks = groups;
+  else delete p.card_unlocks;
+}
+function unlockChooser(p, onchange, details) {
+  return p.players.map((hero, i) => {
+    const n = levels(p)[i];
+    const change = e => {
+      const v = levels(p);
+      v[i] = Number(e.target.value);
+      setUnlocks(p, v);
+      onchange();
+    };
+    const groups = cat.data.card_unlocks?.[hero];
+    return h('div', { class: 'pack' },
+      h('label', { class: 'pick' }, h('span', { text: seatName(i, p) }),
+        h('select', { value: String(n), onchange: change },
+          ['初始卡池', '已解锁 1 组', '已解锁 2 组', '全解锁（3 组）'].map((text,k) => h('option', { value: String(k), text })))),
+      details && groups ? h('small', { class: 'packlist' }, groups.map((cards,j) => h('span', { class: n > j ? 'unlocked' : '',
+        text: '第 ' + (j+1) + ' 组 · ' + cards.map(name).join('、') }))) : null);
+  });
+}
+function allowedCards(p, seat, tier) {
+  const id = p.players[seat], deck = cat.data.roster[id];
+  const pool = (multi(p) ? deck.multi : deck.solo)[tier] || [];
+  const n = p.card_unlocks?.[seat] ?? 3;
+  if (n === 3) return pool;
+  const hidden = cat.data.card_unlocks[id].slice(n).flat();
+  return pool.filter(x => !hidden.includes(x));
+}
+function partyBody(p = S.party) {
+  const out = { version: p.version || S.version, players: p.players.slice(), ascension: p.ascension, picks: (p.picks || p.players.map(() => '')).slice() };
+  setUnlocks(out, levels(p));
+  if (p.shop_after != null && p.shop_after !== 1) out.shop_after = p.shop_after;
+  return out;
+}
+function validUnlocks(p, v) {
+  if (p.shop_after != null && (!versionInfo(v).merchant || !Number.isInteger(p.shop_after) || p.shop_after < 0 || p.shop_after > 3)) return false;
+  return p.card_unlocks == null || (versionInfo(v).card_unlocks && Array.isArray(p.card_unlocks) &&
+    p.card_unlocks.length === p.players.length && p.card_unlocks.every(x => Number.isInteger(x) && x >= 0 && x <= 3));
+}
 /* ───────── 提示、复制、弹窗 ───────── */
 let toastTimer;
 function toast(msg, bad) {
@@ -319,22 +512,36 @@ function renderParty() {
     h('span', { class: 'badge', text: `P${i + 1}` }),
     h('div', { class: 'heroes', role: 'radiogroup', 'aria-label': `P${i + 1} 角色` }, heroes().map(x => h('button', {
       class: 'hero' + (x === hero ? ' on' : ''), dataset: { hero: x }, role: 'radio', 'aria-checked': String(x === hero), title: name(x), text: name(x),
-      onclick: () => { p.players[i] = x; changed(true); }
+      onclick: () => {
+        if (p.players[i] === x) return;
+        const v = levels(p); v[i] = 3; setUnlocks(p, v);
+        p.players[i] = x; changed(true);
+      }
     })))
   )));
+  const partial = !!p.card_unlocks?.some(n => n < 3);
+  $('#partyModel').textContent = partial ? '原版 · 自定义卡池' : '原版 · 全解锁';
+  $('#unlocks').hidden = !cat.data.card_unlocks;
+  $('#unlocksText').textContent = partial ? '已调整' : '全解锁';
+  $('#cardGroups').replaceChildren(...(cat.data.card_unlocks ? unlockChooser(p, () => changed(true), true) : []));
   const opts = openings().filter(x => x !== 'neows_bones').sort(byName);
   $('#choices').replaceChildren(...p.players.map((_, i) => h('label', { class: 'pick' }, h('span', { text: seatName(i) }),
     h('select', { value: opts.includes(p.picks[i]) ? p.picks[i] : '', onchange: e => { p.picks[i] = e.target.value; changed(); } },
       h('option', { value: '', text: '不指定' }), opts.map(x => h('option', { value: x, text: name(x) }))))));
   p.picks = p.picks.map(x => opts.includes(x) ? x : '');
   const chosen = p.picks.filter(Boolean).length;
+  $('#capsuleNote').hidden = cat.detailed_rewards || !p.picks.some(pick => ['small_capsule', 'large_capsule'].includes(pick));
   $('#picksText').textContent = chosen ? `已指定 ${chosen} 席` : '可选';
+  $('#merchantTiming').hidden = !cat.data.merchant;
+  $('#shopAfter').value = String(p.shop_after ?? 1);
+  $('#merchantText').textContent = p.shop_after === 0 ? '初始状态' : '普通战 ' + (p.shop_after ?? 1) + ' 场后';
   $('#level').value = String(p.ascension);
 }
 function setSize(k) {
   const p = S.party;
   while (p.players.length < k) p.players.push(p.players[p.players.length - 1] || 'Ironclad');
   p.players.length = k;
+  setUnlocks(p, levels(p));
   p.picks = p.players.map((_, i) => p.picks[i] || '');
   walk(S.tree, n => { if (n.kind === 'players') n.min = clamp(n.min, 1, k); if (n.who > k) n.who = 0; });
   changed(true);
@@ -392,23 +599,28 @@ function renderLeaf(n, parent, bound) {
   const max = k.max(n, S.party);
   const seats = S.party.players.length;
   const kinds = Object.keys(KINDS).filter(x => !bound || KINDS[x].personal);
+  const kindOption = x => { const ok = x === n.kind || kindAvailable(x, n, bound); return h('option', { value: x, disabled: !ok, text: KINDS[x].label + (ok ? '' : '（此版本无数据）') }); };
   const set = (patch, reset) => {
     Object.assign(n, patch);
-    if (reset) { n.from = 1; n.to = n.kind === 'card' || n.kind === 'potion' ? 3 : 1; }
+    if (reset) {
+      n.from = 1;
+      n.to = KINDS[n.kind].market ? KINDS[n.kind].max() : ['card', 'potion', 'gold'].includes(n.kind) ? 3 : 1;
+    }
     normalizeLeaf(n, bound);
+    if (reset && n.kind === 'card' && n.who === -1 && !choices(n, bound).length) n.who = 0;
     const list = choices(n, bound);
-    if (!list.includes(n.value)) n.value = (n.kind === 'opening' && list.includes('silken_tress')) ? 'silken_tress' : (n.kind === 'map' ? 'Overgrowth' : list[0] || '');
+    if (!list.includes(n.value)) n.value = (n.kind === 'opening' && list.includes('silken_tress')) ? 'silken_tress' : (n.kind === 'map' && list.includes('Overgrowth') ? 'Overgrowth' : list[0] || '');
     changed();
   };
   const fields = [
     h('select', { class: 'kind', 'aria-label': '条件类型', value: n.kind, onchange: e => set({ kind: e.target.value }, true) },
-      h('optgroup', { label: '个人条件' }, kinds.filter(x => KINDS[x].personal).map(x => h('option', { value: x, text: KINDS[x].label }))),
-      bound ? null : h('optgroup', { label: '全队条件' }, kinds.filter(x => !KINDS[x].personal).map(x => h('option', { value: x, text: KINDS[x].label })))),
+      h('optgroup', { label: '个人条件' }, kinds.filter(x => KINDS[x].personal).map(kindOption)),
+      bound ? null : h('optgroup', { label: '全队条件' }, kinds.filter(x => !KINDS[x].personal).map(kindOption))),
     k.personal && !bound && seats > 1 ? h('select', { class: 'who', 'aria-label': '玩家', value: String(n.who), onchange: e => set({ who: int(e.target.value, 0) }) },
       h('option', { value: '0', text: '任一人' }), h('option', { value: '-1', text: '全员' }),
       S.party.players.map((_, i) => h('option', { value: String(i + 1), text: seatName(i) }))) : null,
     k.act ? h('select', { class: 'act', 'aria-label': '幕', value: String(n.act), onchange: e => set({ act: int(e.target.value, 1) }, true) },
-      [1, 2, 3].map(a => h('option', { value: String(a), text: `第 ${a} 幕` }))) : null,
+      [1, 2, 3].map(a => { const ok = a === n.act || choices({ ...n, act: a }, bound).length > 0; return h('option', { value: String(a), disabled: !ok, text: `第 ${a} 幕` + (ok ? '' : '（无数据）') }); })) : null,
     k.tier ? h('select', { class: 'tier', 'aria-label': '稀有度', value: n.tier, onchange: e => set({ tier: e.target.value }, true) },
       ['Common', 'Uncommon', 'Rare'].map(t => h('option', { value: t, text: TIER[t] }))) : null,
     h('button', { class: 'value' + (choices(n, bound).includes(n.value) ? '' : ' bad'), title: '选择目标', onclick: () => openPicker(n, bound) },
@@ -422,6 +634,12 @@ function renderLeaf(n, parent, bound) {
   return h('div', { class: 'leaf' + (k.personal ? ' personal' : ' team') + (err ? ' invalid' : '') },
     h('div', { class: 'fields' }, fields,
       h('button', { class: 'icon ghost del', title: '删除条件', 'aria-label': '删除条件', text: '×', onclick: () => remove(n, parent) })),
+    k.market && cat.data.merchant ? h('div', { class: 'price-filter' },
+      h('label', {}, '最高标价', h('input', { type: 'number', inputmode: 'numeric', min: 1, max: 999,
+        value: n.max_price ?? '', placeholder: '不限', 'aria-label': '最高标价',
+        onchange: e => { n.max_price = e.target.value ? clamp(int(e.target.value, 1), 1, 999) : null; changed(); } }), '金币'),
+      n.kind === 'shopcard' ? h('label', {}, h('input', { type: 'checkbox', checked: !!n.on_sale,
+        onchange: e => { n.on_sale = e.target.checked; changed(); } }), '只看打折卡') : null) : null,
     h('p', { class: 'desc', text: describe(n, bound) }),
     err ? h('p', { class: 'err', text: err }) : null);
 }
@@ -452,6 +670,7 @@ function sameQuery(run) {
     && JSON.stringify(run.query.filter) === JSON.stringify(serialize(S.tree));
 }
 function changed(partyChanged) {
+  S.party.version = S.version;
   if (partyChanged) walk(S.tree, (n, d, bound) => { if (!GROUPS[n.kind]) normalizeLeaf(n, bound); });
   renderParty();
   renderTree();
@@ -459,22 +678,44 @@ function changed(partyChanged) {
     S.run = null;
     if (S.page === 'search') renderOutput();
   }
-  if (S.inspected && JSON.stringify(S.inspected.party) !== JSON.stringify(partyBody())) S.inspected = null;
+  if (S.inspected && JSON.stringify(partyBody(S.inspected.party)) !== JSON.stringify(partyBody())) S.inspected = null;
   updateActions();
   saveDraft();
   if (S.page === 'inspect' && !S.inspecting) renderOutput();
 }
-function saveDraft() { store.set('draft', { party: S.party, tree: S.tree, settings: S.settings, code: S.code }); }
+// 草稿按版本分别保存：{ version, byVersion: { [版本]: { party, tree } }, settings, code }
+function draftStore() {
+  const d = store.get('draft', null) || {};
+  const byVersion = d.byVersion && typeof d.byVersion === 'object' ? d.byVersion : {};
+  if (d.party && !d.byVersion) byVersion[LEGACY_VERSION] = { party: d.party, tree: d.tree }; // 旧格式迁移
+  return { ...d, byVersion };
+}
+function saveDraft() {
+  if (!S.version) return;
+  const d = draftStore();
+  d.byVersion[S.version] = { party: { ...S.party, version: S.version }, tree: S.tree };
+  store.set('draft', { version: S.version, byVersion: d.byVersion, settings: S.settings, code: S.code });
+}
+function sanitizeParty(p) {
+  if (!p || !Array.isArray(p.players) || p.players.length < 1 || p.players.length > 4) return null;
+  if (!p.players.every(x => typeof x === 'string' && Object.hasOwn(cat.data.roster, x))) return null;
+  if (!validUnlocks(p, S.version)) return null;
+  return partyBody({ ...p, version: S.version, ascension: clamp(int(p.ascension, 0), 0, 10), picks: p.players.map((_, i) => p.picks?.[i] || '') });
+}
+function restoreDraft(version) {
+  const v = draftStore().byVersion[version];
+  if (!v) return false;
+  const party = sanitizeParty(v.party);
+  if (party) S.party = party;
+  if (v.tree && GROUPS[v.tree.kind]) S.tree = v.tree;
+  return !!party;
+}
 function loadDraft() {
-  const d = store.get('draft', null);
-  if (!d) return;
   try {
-    if (d.party?.players?.length >= 1 && d.party.players.length <= 4 && d.party.players.every(x => cat.data.roster[x])) {
-      S.party = { players: d.party.players, ascension: clamp(int(d.party.ascension, 0), 0, 10), picks: d.party.players.map((_, i) => d.party.picks?.[i] || '') };
-    }
-    if (d.tree && GROUPS[d.tree.kind]) S.tree = d.tree;
+    const d = draftStore();
     if (d.settings) Object.assign(S.settings, d.settings);
     if (d.code) S.code = d.code;
+    restoreDraft(S.version);
   } catch { /* 忽略损坏的草稿 */ }
 }
 
@@ -494,7 +735,7 @@ function blocking() {
   return '';
 }
 async function startSearch(resume) {
-  if (controller) return;
+  if (controller || S.switching || S.inspecting) return;
   if (resume && !sameQuery(S.run)) return toast('条件或队伍已改变，请重新开始筛选。', true);
   readSettings();
   const bad = blocking();
@@ -505,7 +746,7 @@ async function startSearch(resume) {
   const query = { party: partyBody(), filter: serialize(S.tree), start, limit: S.settings.limit, budget: S.settings.budget, workers: S.settings.workers };
   const prev = resume ? S.run : null;
   S.run = {
-    query, tree: clone(S.tree), party: clone(S.party),
+    query, version: S.version, tree: clone(S.tree), party: clone(S.party),
     results: prev ? prev.results : [], base: prev ? { scanned: prev.scanned, found: prev.found, ms: prev.ms } : { scanned: 0, found: 0, ms: 0 },
     origin: prev ? prev.origin : '', start, next: start, scanned: prev ? prev.scanned : 0, found: prev ? prev.found : 0, ms: prev ? prev.ms : 0,
     session: { scanned: 0, budget: S.settings.budget, found: 0, limit: S.settings.limit },
@@ -540,6 +781,10 @@ async function startSearch(resume) {
 }
 function step(run, p) {
   if (p.error) throw new Error(p.error);
+  if (p.version !== run.version || p.results?.some(r => r.version !== run.version)) {
+    controller?.abort();
+    throw new Error('搜索返回了其他版本的结果，已停止。');
+  }
   if (!run.origin) run.origin = p.start;
   run.start = p.start; run.next = p.next;
   run.session.scanned = p.scanned; run.session.found = p.found;
@@ -563,8 +808,8 @@ function renderOutput() {
   const run = S.run;
   if (!run) return out.replaceChildren(emptyState());
   const list = h('div', { id: 'results', class: 'results' }, run.results.map(r => resultCard(r, run)));
-  out.replaceChildren(progressPanel(run), list,
-    !run.results.length ? h('p', { id: 'noResults', class: 'empty', text: run.status === 'running' ? '正在扫描，命中的种子会实时出现在这里。' : '本次扫描范围内没有命中。可放宽条件或继续搜索。' }) : null);
+  out.replaceChildren(progressPanel(run), list);
+  if (!run.results.length) out.append(h('p', { id: 'noResults', class: 'empty', text: run.status === 'running' ? '正在扫描，命中的种子会实时出现在这里。' : '本次扫描范围内没有命中。可放宽条件或继续搜索。' }));
   updateProgress();
 }
 function emptyState() {
@@ -574,11 +819,11 @@ function emptyState() {
     h('p', { text: '选好队伍与条件后点击「开始筛选」。每个结果都能展开查看各席奖励和命中原因。' }),
     h('div', { class: 'row' },
       h('button', { text: '载入三人示例', onclick: () => applyPreset(builtinPresets()[0]) }),
-      h('button', { text: `分析示例种子 ${EXAMPLE}`, onclick: () => { applyPreset(builtinPresets()[0], true); S.code = EXAMPLE; $('#code').value = EXAMPLE; setPage('inspect'); inspect(); } })),
+      h('button', { text: `分析示例种子 ${EXAMPLE}`, onclick: runExample })),
     notesList(true));
 }
 function notesList(compact) {
-  return h('ul', { class: 'notes' + (compact ? ' compact' : '') }, NOTES.map(([t, d]) => h('li', {}, h('b', { text: t }), h('span', { text: d }))));
+  return h('ul', { class: 'notes' + (compact ? ' compact' : '') }, notes().map(([t, d]) => h('li', {}, h('b', { text: t }), h('span', { text: d }))));
 }
 function progressPanel(run) {
   return h('div', { class: 'progress', id: 'progress' },
@@ -614,10 +859,13 @@ function updateProgress() {
 function updateActions() {
   const go = $('#go'), resume = $('#resume');
   const running = !!controller;
-  for (const el of $$('#controls article, #presets')) el.inert = running || S.inspecting;
-  for (const el of $$('#nav button')) el.disabled = running || S.inspecting;
+  for (const el of $$('#controls article, #presets')) el.inert = running || S.inspecting || S.switching;
+  for (const el of $$('#nav button')) el.disabled = running || S.inspecting || S.switching;
+  $('#version').disabled = running || S.inspecting || S.switching;
+  $('#verline button')?.toggleAttribute('disabled', running || S.inspecting || S.switching);
   if (S.page === 'search') {
-    go.textContent = running ? '停止搜索' : '开始筛选';
+    go.disabled = S.switching || (!running && problems.size > 0);
+    go.textContent = running ? '停止搜索' : problems.size ? '请修正 ' + problems.size + ' 项条件' : '开始筛选';
     go.classList.toggle('danger', running);
     go.classList.toggle('primary', !running);
     resume.hidden = running || !sameQuery(S.run) || !S.run.next;
@@ -625,15 +873,14 @@ function updateActions() {
   } else {
     go.textContent = S.inspecting ? '分析中…' : '分析种子';
     go.classList.remove('danger'); go.classList.add('primary');
-    go.disabled = S.inspecting;
+    go.disabled = S.inspecting || S.switching;
     resume.hidden = true;
   }
-  if (S.page === 'search') go.disabled = false;
 }
 
 /* ───────── 结果卡片 ───────── */
 function resultCard(r, ctx) {
-  const ids = targetIds(ctx.tree);
+  const match = highlights(ctx.tree, r);
   const acts = r.acts || [];
   const ev = evaluateSafe(ctx.tree, r);
   return h('article', { class: 'result' },
@@ -644,12 +891,25 @@ function resultCard(r, ctx) {
         saveButton(r, ctx.party),
         h('button', { class: 'text', text: '详情', onclick: () => openDetail(r, ctx) }))),
     h('div', { class: 'acts' }, acts.map((a, i) => h('div', {},
-      h('small', { text: `第 ${i + 1} 幕 · ${name(a.map)}` }),
-      h('span', {}, mark(a.bosses.map(name).join(' / '), a.bosses.some(b => ids.has(b)))),
-      i ? h('em', {}, mark(name(a.ancient), ids.has(a.ancient))) : null))),
+      h('small', { class: match('map', a.map, i) ? 'hit' : '', text: `第 ${i + 1} 幕 · ${name(a.map)}` }),
+      h('span', {}, mark(a.bosses.map(name).join(' / '), a.bosses.some(b => match('boss', b, i)))),
+      i ? h('em', {}, mark(name(a.ancient), match('ancient', a.ancient, i))) : null))),
     h('div', { class: 'seats' }, r.players.map((p, i) => h('div', { class: 'seatline' },
       h('span', { class: 'badge', text: `P${i + 1}` }), h('b', { text: name(p.hero) }),
-      h('span', { class: 'offer' }, p.offer.map((o, k) => h('span', { class: 'relic' + (k === 2 ? ' cost' : '') + (ids.has(o) ? ' hit' : '') + (p.pick === o ? ' picked' : ''), title: k === 2 ? '代价选项' : '', text: name(o) })))))));
+      openingList(p, i, match, false)))));
+}
+function openingList(p, i, match, full) {
+  const eggs = p.capsule || [];
+  const badge = (type, id, label, cls = '') => h('span', {
+    class: 'relic' + cls + (match(type, id, i) ? ' hit' : ''), text: label
+  });
+  const picks = p.offer.map((o, k) => badge('opening', o, name(o) + (p.pick === o ? ' ✓' : ''),
+    (k === 2 ? ' cost' : '') + (p.pick === o ? ' picked' : '')));
+  const chosen = ['small_capsule', 'large_capsule'].includes(p.pick);
+  const extras = eggs.length && (full || chosen || eggs.some(x => match('capsule', x, i))) ?
+    h('span', { class: 'capsule-list' }, h('small', { text: chosen ? '扭蛋开出' : '扭蛋预览' }),
+      eggs.map(x => badge('capsule', x, name(x)))) : null;
+  return h('span', { class: 'offer' }, picks, extras);
 }
 const mark = (text, hit) => h('span', { class: hit ? 'hit' : '', text });
 function evaluateSafe(tree, r) { if (!tree) return null; try { return evaluate(tree, r); } catch { return null; } }
@@ -667,23 +927,31 @@ let lastTab = 'overview';
 function openDetail(r, ctx) { modal(`种子 ${r.seed}`, detailView(r, ctx), true); }
 function shareText(r, party) {
   const lines = [
-    `塔镜 SpireLens · 游戏版本 ${cat.version}`,
+    `塔镜 SpireLens`,
+    `规则版本：${versionText(party.version)}`,
     `种子：${r.seed}`,
     `队伍：${party.players.map((x, i) => `P${i + 1} ${name(x)}`).join(' / ')} · 进阶 ${party.ascension}`
   ];
   if (party.picks.some(Boolean)) lines.push(`开局领取：${party.picks.map((x, i) => `P${i + 1} ${x ? name(x) : '未指定'}`).join(' / ')}`);
+  if (r.players[0]?.merchant) lines.push('首店按进店前连续 ' + r.players[0].merchant.after + ' 场普通战计算');
   lines.push(`第一幕：${name(r.acts[0].map)} · 首领 ${r.acts.map(a => a.bosses.map(name).join('+')).join(' → ')}`);
   r.players.forEach((p, i) => lines.push(`P${i + 1} 开局：${p.offer.map(name).join('、')}`));
-  lines.push('前提：原版全解锁、全地图已发现；事件队列不等于问号顺序。');
+  r.players.forEach((p, i) => {
+    if (p.capsule?.length) lines.push('P' + (i + 1) + ' 扭蛋候选 · ' + p.capsule.map(name).join('、'));
+  });
+  lines.push(unlockLabel(party) + '。其余内容按全解锁、全地图已发现计算，事件可能跳过。');
   return lines.join('\n');
 }
 function detailView(r, ctx) {
   const party = ctx.party, tree = ctx.tree;
-  const ids = targetIds(tree);
+  const ver = party.version || S.version;
+  const foreign = ver !== S.version;
+  const match = highlights(tree, r);
   const tabs = [
-    ['overview', '概览', () => overviewTab(r, ids)],
-    ...r.players.map((p, i) => [`p${i}`, `P${i + 1} ${name(p.hero)}`, () => playerTab(r, i, ids)]),
-    ['map', '地图与战斗', () => mapTab(r, ids)],
+    ['overview', '概览', () => overviewTab(r, match)],
+    ...(r.players.every(p => p.merchant) ? [['merchant', '首店库存', () => merchantView(r, match)]] : []),
+    ...r.players.map((p, i) => [`p${i}`, `P${i + 1} ${name(p.hero)}`, () => playerTab(r, i, match)]),
+    ['map', '地图与战斗', () => mapTab(r, match)],
     ['why', '命中解释', () => whyTab(r, tree)]
   ];
   const panel = h('div', { class: 'tabpanel' });
@@ -696,74 +964,181 @@ function detailView(r, ctx) {
   return h('div', { class: 'detail' },
     h('div', { class: 'dhead' },
       h('div', {}, h('div', { class: 'seed big', text: r.seed }),
-        h('small', { text: `${party.players.map(name).join(' · ')} · 进阶 ${party.ascension} · v${cat.version}` })),
+        h('small', { text: `${party.players.map(name).join(' · ')} · 进阶 ${party.ascension} · ${unlockLabel(party)}` }),
+        h('small', { class: 'vertag' + (versionInfo(ver).branch === 'public' ? '' : ' beta'), text: versionText(ver) })),
       h('div', { class: 'row' },
         saveButton(r, party),
         h('button', { text: '复制种子', onclick: () => copy(r.seed) }),
         h('button', { text: '复制分享文本', onclick: () => copy(shareText(r, party), '已复制分享文本') }),
-        h('button', { class: 'text', text: '复制 JSON', onclick: () => copy(JSON.stringify({ version: cat.version, party: partyBody(party), filter: serialize(tree), result: r }, null, 2), '已复制 JSON') }))),
+        h('button', { class: 'text', text: '复制 JSON', onclick: () => { const v = versionInfo(ver); copy(JSON.stringify({ version: v.version, branch: v.branch || '', build: v.build || '', party: partyBody(party), filter: tree ? serialize(tree) : null, result: r }, null, 2), '已复制 JSON'); } }))),
+    foreign ? h('p', { class: 'err', text: `该结果属于 ${versionText(ver)}，当前载入的是 ${S.version}。名称按当前数据显示，可能有出入；命中解释已停用。` }) : null,
     bar, panel);
 }
-function list(items, ids, opts = {}) {
-  return h('ol', { class: 'seq' + (opts.cls ? ' ' + opts.cls : ''), start: opts.start || 1 }, items.map((x, k) => h('li', { class: ids.has(x) ? 'hit' : '', title: x }, h('span', { text: name(x) }), opts.tag?.(x, k))));
+function list(items, match, kind, index, tier) {
+  return h('ol', { class: 'seq' }, items.map((x, k) => h('li', { class: match(kind, x, index, k + 1, tier) ? 'hit' : '', title: x }, h('span', { text: name(x) }))));
 }
-function overviewTab(r, ids) {
+function overviewTab(r, match) {
   return h('div', { class: 'grid' },
     r.acts.map((a, i) => h('section', { class: 'card' },
-      h('h4', { text: `第 ${i + 1} 幕 · ${name(a.map)}` }),
+      h('h4', { class: match('map', a.map, i) ? 'hit' : '', text: `第 ${i + 1} 幕 · ${name(a.map)}` }),
       h('dl', { class: 'kv' },
-        h('dt', { text: '首领' }), h('dd', {}, a.bosses.map((b, k) => h('span', { class: 'pill' + (ids.has(b) ? ' hit' : ''), text: (a.bosses.length > 1 ? (k ? '第二首领 ' : '第一首领 ') : '') + name(b) }))),
-        h('dt', { text: '先古' }), h('dd', {}, h('span', { class: 'pill' + (ids.has(a.ancient) ? ' hit' : ''), text: name(a.ancient) })),
-        h('dt', { text: '宝箱' }), h('dd', {}, (r.chests?.[i] || []).map(c => h('span', { class: 'pill' + (ids.has(c) ? ' hit' : ''), text: name(c) }))),
+        h('dt', { text: '首领' }), h('dd', {}, a.bosses.map((b, k) => h('span', { class: 'pill' + (match('boss', b, i) ? ' hit' : ''), text: (a.bosses.length > 1 ? (k ? '第二首领 ' : '第一首领 ') : '') + name(b) }))),
+        h('dt', { text: '先古' }), h('dd', {}, h('span', { class: 'pill' + (match('ancient', a.ancient, i) ? ' hit' : ''), text: name(a.ancient) })),
+        h('dt', { text: '宝箱' }), h('dd', {}, (r.chests?.[i] || []).map(c => h('span', { class: 'pill' + (match('chest', c, i) ? ' hit' : ''), text: name(c) }))),
         h('dt', { text: '事件前 5' }), h('dd', { text: a.events.slice(0, 5).map(name).join('、') })))),
     h('section', { class: 'card span' }, h('h4', { text: '开局三选一' }),
       r.players.map((p, i) => h('div', { class: 'seatline' }, h('span', { class: 'badge', text: `P${i + 1}` }), h('b', { text: name(p.hero) }),
-        h('span', { class: 'offer' }, p.offer.map((o, k) => h('span', { class: 'relic' + (k === 2 ? ' cost' : '') + (ids.has(o) ? ' hit' : '') + (p.pick === o ? ' picked' : ''), text: name(o) + (p.pick === o ? ' ✓' : '') })))))));
+        openingList(p, i, match, true)))));
 }
-function playerTab(r, i, ids) {
+function merchantView(r, match) {
+  const after = r.players[0].merchant.after;
+  const section = (i, kind, title, entries) => h('section', { class: 'shelf' },
+    h('h5', { text: title }), h('ol', {}, entries.map((item, j) =>
+      h('li', { class: (match(kind, item.id, i, j + 1) ? 'hit ' : '') + (item.sale ? 'sale' : '') },
+        h('small', { text: String(j + 1) }), h('span', { title: item.id, text: name(item.id) }),
+        item.sale ? h('em', { text: '打折' }) : j >= 5 ? h('em', { text: '无色' }) : null,
+        h('b', { text: item.cost + ' 金' })))));
+  return h('div', { class: 'stock' },
+    h('h4', { text: '第一幕首家普通商店 · ' + (after ? '连续 ' + after + ' 场普通战后' : '初始状态') }),
+    h('p', { class: 'hint', text: '标价计入商店本身的打折卡。未计其他折扣、补货或进店前的额外抽取。可在队伍下方的「第一家商店」调整进店时机。' }),
+    h('div', { class: 'grid' }, r.players.map((p, i) =>
+      h('article', { class: 'card' },
+        h('h4', {}, h('span', { class: 'badge', text: 'P' + (i + 1) }), ' ' + name(p.hero),
+          h('small', { text: '删牌 ' + p.merchant.removal + ' 金' })),
+        section(i, 'shopcard', '卡牌', p.merchant.cards),
+        section(i, 'shoprelic', '遗物', p.merchant.relics),
+        section(i, 'shoppotion', '药水', p.merchant.potions)))));
+}
+function battleView(f, index, i, match) {
+  const bundle = (cards, label) => h('div', { class: 'cards' },
+    label ? h('small', { text: label }) : null,
+    cards.map(c => h('span', { class: 'cardname' + (match('card', c, i, index + 1) ? ' hit' : ''), text: name(c) })));
+  const drop = f.potion ? f.potion_id ? name(f.potion_id) : '掉落药水' : '无药水';
+  const hit = match('potion', f.potion_id, i, index + 1) || match('potion', f.potion ? 'yes' : 'no', i, index + 1);
+  return h('div', { class: 'fight' },
+    h('div', { class: 'row loot' }, h('small', { text: '第 ' + (index + 1) + ' 场' }),
+      f.gold != null ? h('span', { class: 'coins' + (match('gold', String(f.gold), i, index + 1) ? ' hit' : ''), text: f.gold + ' 金币' }) : null,
+      h('span', { class: 'potion' + (f.potion ? ' yes' : '') + (hit ? ' hit' : ''), text: drop })),
+    bundle(f.cards, f.extra_cards ? '第一组' : ''),
+    f.extra_cards ? bundle(f.extra_cards, '转经轮') : null);
+}
+function playerTab(r, i, match) {
   const p = r.players[i];
+  const chosen = ['small_capsule', 'large_capsule'].includes(p.pick);
   const bag = (t, n) => h('details', { class: 'card', open: t !== 'Rare' }, h('summary', { text: `${TIER[t]}遗物袋 · 共 ${p.bags?.[t]?.length || 0}` }),
-    list((p.bags?.[t] || []).slice(0, n), ids), (p.bags?.[t]?.length || 0) > n ? h('button', { class: 'text', text: '显示全部', onclick: e => { e.currentTarget.parentElement.querySelector('ol').replaceWith(list(p.bags[t], ids)); e.currentTarget.remove(); } }) : null);
+    list((p.bags?.[t] || []).slice(0, n), match, 'relic', i, t), (p.bags?.[t]?.length || 0) > n ? h('button', { class: 'text', text: '显示全部', onclick: e => { e.currentTarget.parentElement.querySelector('ol').replaceWith(list(p.bags[t], match, 'relic', i, t)); e.currentTarget.remove(); } }) : null);
   return h('div', { class: 'grid' },
     h('section', { class: 'card' }, h('h4', { text: '开局三选一' }),
-      h('div', { class: 'offer col' }, p.offer.map((o, k) => h('span', { class: 'relic' + (k === 2 ? ' cost' : '') + (ids.has(o) ? ' hit' : '') + (p.pick === o ? ' picked' : ''), text: `${name(o)}${k === 2 ? ' · 代价' : ''}${p.pick === o ? ' · 已领取' : ''}` }))),
-      p.pick ? null : h('p', { class: 'hint', text: '未指定领取：战斗奖励按未领取消耗计算。' })),
+      h('div', { class: 'offer col' }, p.offer.map((o, k) => h('span', { class: 'relic' + (k === 2 ? ' cost' : '') + (match('opening', o, i) ? ' hit' : '') + (p.pick === o ? ' picked' : ''), text: `${name(o)}${k === 2 ? ' · 代价' : ''}${p.pick === o ? ' · 已领取' : ''}` }))),
+      p.capsule?.length ? h('p', { class: 'capsule-list' }, h('small', { text: chosen ? '扭蛋开出' : '扭蛋预览' }),
+        p.capsule.map(id => h('span', { class: 'relic' + (match('capsule', id, i) ? ' hit' : ''), text: name(id) }))) : null,
+      chosen ? h('p', { class: 'hint', text: p.capsule?.length ? '战斗奖励已计入扭蛋效果。下方展示初始遗物袋。' :
+        '此版本仅计算扭蛋占用的随机数。实际开出的遗物可能改变卡牌与药水。' }) : !p.pick ?
+        h('p', { class: 'hint', text: '未指定领取，战斗奖励按开局未消耗奖励随机数计算。' }) : null),
     h('section', { class: 'card' }, h('h4', { text: '前三场普通战奖励' }),
-      (p.fights || []).map((f, k) => h('div', { class: 'fight' }, h('small', { text: `第 ${k + 1} 场` }),
-        h('span', { class: 'potion' + (f.potion ? ' yes' : ''), title: f.potion ? '掉落药水' : '无药水', text: f.potion ? '药水' : '—' }),
-        h('span', { class: 'cards' }, f.cards.map(c => h('span', { class: 'cardname' + (ids.has(c) || ids.has(String(c).split('.')[0]) ? ' hit' : ''), text: name(c) })))))),
-    h('section', { class: 'card' }, h('h4', { text: '商店第 3 栏遗物序列' }), list((p.bags?.Shop || []).slice(0, 8), ids),
-      h('details', {}, h('summary', { text: `全部 ${p.bags?.Shop?.length || 0} 项` }), list(p.bags?.Shop || [], ids))),
+      (p.fights || []).map((f, k) => battleView(f, k, i, match))),
+    h('section', { class: 'card' }, h('h4', { text: '商店第 3 栏遗物序列' }), list((p.bags?.Shop || []).slice(0, 8), match, 'shop', i),
+      h('details', {}, h('summary', { text: `全部 ${p.bags?.Shop?.length || 0} 项` }), list(p.bags?.Shop || [], match, 'shop', i))),
     bag('Common', 8), bag('Uncommon', 8), bag('Rare', 8));
 }
-function mapTab(r, ids) {
+function mapTab(r, match) {
   return h('div', { class: 'grid' }, r.acts.map((a, i) => h('section', { class: 'card' },
-    h('h4', { text: `第 ${i + 1} 幕 · ${name(a.map)}` }),
-    h('details', { open: true }, h('summary', { text: `普通战 ${a.enemies.length} 场` }), list(a.enemies, ids)),
-    h('details', {}, h('summary', { text: `精英战 ${a.elites.length} 场` }), list(a.elites, ids)),
-    h('details', {}, h('summary', { text: `事件队列 ${a.events.length} 个` }), list(a.events, ids),
+    h('h4', { class: match('map', a.map, i) ? 'hit' : '', text: `第 ${i + 1} 幕 · ${name(a.map)}` }),
+    h('details', { open: true }, h('summary', { text: `普通战 ${a.enemies.length} 场` }), list(a.enemies, match, 'enemy', i)),
+    h('details', {}, h('summary', { text: `精英战 ${a.elites.length} 场` }), list(a.elites, match, 'elite', i)),
+    h('details', {}, h('summary', { text: `事件队列 ${a.events.length} 个` }), list(a.events, match, 'event', i),
       h('p', { class: 'hint', text: '事件队列是抽取顺序，不保证对应第几个问号房间。' })))));
 }
 function whyTab(r, tree) {
   const res = evaluateSafe(tree, r);
-  if (!res) return h('p', { class: 'empty', text: '无法解释：当前条件与该结果的队伍不一致。' });
+  if (!res) return h('p', { class: 'empty', text: tree ? '无法解释：当前条件与该结果的队伍不一致。' : '该结果与当前版本不同，命中解释已停用。请切换到对应版本后重新分析。' });
   const node = (n, e, bound) => {
-    const seats = e.seats?.length ? ` · ${e.seats.map(i => seatName(i, { players: r.players.map(p => p.hero) })).join('、')}` : '';
+    const seat = i => seatName(i, { players: r.players.map(p => p.hero) });
+    const seats = !bound && e.seats?.length ? ` · ${e.seats.map(seat).join('、')}` : '';
     const pos = e.pos && KINDS[n.kind]?.max(n, { players: r.players }) > 1 ? ` · 位于第 ${e.pos} ${KINDS[n.kind].unit || '位'}` : '';
     return h('li', { class: e.ok ? 'ok' : 'no' },
       h('span', { class: 'mark', text: e.ok ? '✓' : '✗' }),
       h('span', { text: describe(n, bound) }), h('small', { text: seats + pos }),
-      n.children ? h('ul', {}, n.children.map((c, j) => node(c, e.children[j], bound || n.kind === 'players'))) : null);
+      e.per ? e.per.map((row, i) => h('details', { open: e.seats.includes(i) || !e.ok },
+        h('summary', { text: seat(i) + ' · ' + row.filter(v => v.ok).length + '/' + n.children.length + ' 项命中' }),
+        h('ul', {}, n.children.map((c, j) => node(c, row[j], true))))) :
+        n.children ? h('ul', {}, n.children.map((c, j) => node(c, e.children[j], bound))) : null);
   };
   return h('div', {},
     h('p', { class: 'verdict ' + (res.ok ? 'ok' : 'no'), text: res.ok ? '该种子满足当前全部条件。' : '该种子不满足当前条件（以下为逐条结果）。' }),
     h('ul', { class: 'why' }, node(tree, res, false)),
-    h('p', { class: 'hint', text: '解释由浏览器根据返回结果复算；“同一人满足”组下列出满足该项的席位。' }));
+    h('p', { class: 'hint', text: '浏览器根据返回结果逐项复算。展开各席位可查看同一玩家满足了哪些条件。' }));
+}
+
+function openHistory() {
+  const file = h('input', { type: 'file', accept: '.run,.json', id: 'historyFile' });
+  const status = h('div', { 'aria-live': 'polite', class: 'comparison' });
+  const error = e => status.replaceChildren(h('p', { class: 'err', text: e.message || '无法读取这局历史记录。' }));
+  const render = async (run, button) => {
+    button.disabled = file.disabled = true;
+    for (const select of $$('select', status)) select.disabled = true;
+    try {
+      const { rows, skipped, selected } = await SpireHistory.compare(run, async body => (await post('/api/inspect', body)).json());
+      const ok = rows.filter(row => row.ok);
+      const diff = rows.filter(row => !row.ok);
+      const lookup = new Map(Object.entries(cat.names).map(([id, cn]) => [SpireHistory.key(id), cn]));
+      const display = entries => entries.map(s => s === 'yes' || s === 'no' ? name(s) : lookup.get(SpireHistory.key(s)) || s).join(' · ');
+      const line = row => h('div', { class: 'compared' + (row.ok ? '' : ' diff') },
+        h('strong', { text: (row.ok ? '✓ ' : '△ ') + row.title }),
+        h('div', {}, h('span', { text: (row.ok ? '' : '记录中为 ') + display(row.actual) }),
+          row.positions ? h('small', { text: '对应候选位置 ' + row.positions.map(n => n || '未找到').join('、') })
+            : !row.ok ? h('small', { text: '预测为 ' + display(row.expected) }) : null));
+      const adjust = () => {
+        const edit = h('section', { class: 'card' }, h('h4', { text: '调整角色卡牌的解锁组数' }),
+          h('p', { class: 'hint', text: '调整后会按新的假设重新计算。历史记录不能证明当时的解锁进度。' }),
+          unlockChooser(run.party, () => {}, false));
+        const again = h('button', { class:'primary', text:'重新核对', onclick: () => render(run, again) });
+        edit.append(again); status.replaceChildren(edit);
+      };
+      const load = async () => {
+        if (selected.version !== S.version && !await switchVersion(selected.version, { quiet: true })) return;
+        S.party = selected; S.code = run.seed; $('#code').value = run.seed;
+        closeModal(); changed(true); setPage('inspect'); inspect();
+      };
+      status.replaceChildren(h('div', {},
+        h('div', { class: 'row between' }, h('h3', { text: run.seed + ' · v' + selected.version }), versionInfo(selected.version).card_unlocks ? h('button', { text: '调整卡牌进度', onclick: adjust }) : null, h('button', { text: '用此队伍分析', onclick: load })),
+        h('p', { class: 'summary', text: ok.length + ' 项一致 · ' + diff.length + ' 项差异 · ' + skipped.length + ' 项跳过' }),
+        h('p', { class: 'hint', text: '核对前提为' + unlockLabel(selected) + '。商店只核对第 3 栏遗物。事件只比较相对次序，宝箱与卡牌忽略顺序。战斗奖励只比较开局后连续普通战，最多三场。记录中的金币可能含额外收入。' }),
+        diff.length ? h('section', { class: 'card' }, h('h4', { text: '需要复核' }), diff.map(line),
+          h('p', { class: 'hint', text: '解锁进度、额外抽取和路线都可能影响预测。历史记录无法还原所有前提。' })) : null,
+        ok.length ? h('details', { class: 'card', open: !diff.length }, h('summary', { text: '一致的项目（' + ok.length + '）' }), ok.map(line)) : null,
+        skipped.length ? h('details', { class: 'card' }, h('summary', { text: '跳过的项目' }), skipped.map(t => h('p', { text: t }))) : null));
+    } catch (e) { error(e); }
+    finally { file.disabled = false; }
+  };
+  file.addEventListener('change', async () => {
+    const selected = file.files[0];
+    if (!selected) return;
+    file.value = '';
+    try {
+      if (selected.size > 8 * 1024 * 1024) throw new Error('单局文件不得超过 8 MB。');
+      const run = SpireHistory.parse(await selected.text());
+      const info = meta.versions.find(v => v.version === run.party.version);
+      if (unavailable(info)) throw new Error('这局使用 v' + run.party.version + '，暂无对应规则。已停止核对。');
+      const inputs = info.card_unlocks ? h('details', { class: 'card' }, h('summary', { text: '按角色卡牌解锁进度核对' }),
+        h('p', { class: 'hint', text: '记录未包含完整解锁进度。默认全解锁，也可按当时的卡组数量指定。' }),
+        unlockChooser(run.party, () => {}, false)) : null;
+      const check = h('button', { class: 'primary', text: '核对这局', onclick: () => render(run, check) });
+      status.replaceChildren(h('h3', { text: run.seed + ' · ' + info.label + ' v' + run.party.version }),
+        h('p', { text: run.party.players.map(name).join(' · ') + '，进阶 ' + run.party.ascension }),
+        ...(inputs ? [inputs] : []),
+        h('p', { class: 'hint', text: '点击核对后，仅将版本、种子、角色顺序、进阶、指定的卡牌进度和可模拟的开局领取交给塔镜服务计算。' }), check);
+    } catch (e) { error(e); }
+  });
+  modal('实战核对', h('div', { class: 'source' },
+    h('p', { text: '选择 Steam 存档的 history 目录里的一局 .run 文件。支持标准模式和 1–4 人队伍。' }),
+    h('p', { class: 'hint', text: '文件由浏览器读取，原文件和玩家身份不会上传。本次核对不会保存历史记录或更改当前查询。' }),
+    h('label', { class: 'filepick' }, '选择 .run 文件', file), status), true);
 }
 
 /* ───────── 单种分析 ───────── */
 async function inspect() {
-  if (S.inspecting) return;
+  if (controller || S.inspecting || S.switching) return;
   let seed;
   try { seed = normalizeSeed($('#code').value); } catch (e) { toast(e.message, true); return; }
   $('#code').value = seed; S.code = seed; saveDraft();
@@ -771,7 +1146,9 @@ async function inspect() {
   $('#output').replaceChildren(h('div', { class: 'loading' }, h('i'), '正在分析 ', seed, ' …'));
   try {
     const res = await post('/api/inspect', { seed, party: partyBody() });
-    S.inspected = { result: await res.json(), party: clone(S.party) };
+    const result = await res.json();
+    if (result?.version !== S.version) throw new Error(`服务端返回的是 ${result.version} 的结果，与当前 ${S.version} 不符，已拒绝显示。`);
+    S.inspected = { result, party: clone(S.party) };
   } catch (e) {
     S.inspected = { error: e.message, party: clone(S.party) };
   } finally {
@@ -783,20 +1160,25 @@ function inspectView() {
   if (!it) return h('div', { class: 'empty-state' }, h('img', { src: 'tower.svg', alt: '', class: 'art', width: 640, height: 260 }),
     h('h3', { text: '输入种子码，查看整局预测' }),
     h('p', { text: '会展示每幕首领、先古、事件与战斗队列，以及每位玩家的开局选项、前三场奖励和遗物袋顺序。' }),
-    h('div', { class: 'row' }, h('button', { text: `试试 ${EXAMPLE}（铁甲 · 静默 · 静默）`, onclick: () => { applyPreset(builtinPresets()[0], true); $('#code').value = EXAMPLE; inspect(); } })));
+    h('div', { class: 'row' }, h('button', { text: `试试 ${EXAMPLE}（铁甲 · 静默 · 静默，v${S.version}）`, onclick: runExample })));
   if (it.error) return h('div', { class: 'error-state' }, h('h3', { text: '无法分析该种子' }), h('p', { text: it.error }), h('button', { text: '重试', onclick: inspect }));
   return h('div', { class: 'panel' }, detailView(it.result, { party: it.party, tree: S.tree }));
 }
 
 /* ───────── 收藏 ───────── */
-const savedList = () => store.get('saved', []);
+// 旧收藏没有版本字段：补上迁移版本，并让 key 包含版本。
+const savedList = () => store.get('saved', []).map(x => {
+  if (x.party && !x.party.version) { const party = { ...x.party, version: x.version || LEGACY_VERSION }; return { ...x, party, version: party.version, key: savedKey(x.seed, party) }; }
+  return { ...x, version: x.version || x.party?.version };
+});
 function toggleSaved(r, party) {
   const all = savedList(), key = savedKey(r.seed, party);
   const k = all.findIndex(x => x.key === key);
   if (k >= 0) { all.splice(k, 1); toast('已取消收藏'); }
   else {
     if (all.length >= 300) { toast('收藏夹最多 300 条，请先清理。', true); return; }
-    all.unshift({ key, seed: r.seed, party: partyBody(party), result: r, note: '', time: Date.now(), version: cat.version });
+    const body = partyBody(party);
+    all.unshift({ key, seed: r.seed, party: body, result: r, note: '', time: Date.now(), version: body.version, build: versionInfo(body.version).build || '' });
     toast('已加入收藏夹');
   }
   store.set('saved', all); updateSavedCount();
@@ -804,31 +1186,38 @@ function toggleSaved(r, party) {
 }
 function updateSavedCount() { const n = savedList().length; $('#savedCount').textContent = n ? String(n) : ''; }
 function renderLibrary() {
-  const all = savedList();
+  const every = savedList();
+  const all = S.savedFilter ? every.filter(x => x.version === S.version) : every;
   const lib = $('#library');
   const head = h('div', { class: 'libhead' },
-    h('p', { text: all.length ? `共 ${all.length} 条，保存在本机浏览器中。` : '' }),
+    h('p', { text: every.length ? `共 ${every.length} 条${S.savedFilter ? `，当前版本 ${S.version} 有 ${all.length} 条` : ''}，保存在本机浏览器中。` : '' }),
     h('div', { class: 'row' },
+      every.length ? h('button', { class: S.savedFilter ? 'on' : '', 'aria-pressed': String(S.savedFilter), text: S.savedFilter ? '显示全部版本' : '只看当前版本', onclick: () => { S.savedFilter = !S.savedFilter; renderLibrary(); } }) : null,
       all.length ? h('button', { text: '复制全部种子', onclick: () => copy(all.map(x => x.seed).join('\n')) }) : null,
       all.length ? h('button', { text: '导出', onclick: () => copy(JSON.stringify(all.map(({ result, ...x }) => x)), '已复制收藏 JSON') }) : null,
       h('button', { text: '导入', onclick: importSaved })));
   if (!all.length) return lib.replaceChildren(head, h('div', { class: 'empty-state' }, h('img', { src: 'tower.svg', alt: '', class: 'art', width: 640, height: 260 }),
     h('h3', { text: '收藏夹还是空的' }), h('p', { text: '在搜索结果或单种分析里点 ☆ 即可收藏，可添加备注、随时复查。' })));
   lib.replaceChildren(head, h('div', { class: 'library' }, all.map(item => {
-    const party = { ...item.party, picks: item.party.picks || item.party.players.map(() => '') };
+    const party = { ...item.party, version: item.version, picks: item.party.picks || item.party.players.map(() => '') };
+    const same = item.version === S.version;
     return h('article', { class: 'result saved' },
       h('div', { class: 'rhead' },
         h('button', { class: 'seed', text: item.seed, title: '复制种子', onclick: () => copy(item.seed) }),
-        h('span', { class: 'tag', text: `${party.players.map(name).join(' · ')} · 进阶 ${party.ascension}` }),
+        h('span', { class: 'tag', text: `${party.players.map(name).join(' · ')} · 进阶 ${party.ascension} · ${unlockLabel(party)}` }),
+        h('span', { class: 'vertag' + (versionInfo(item.version).branch === 'public' ? '' : ' beta'), title: '收藏时使用的规则版本', text: versionText(item.version) }),
         h('div', { class: 'row' },
-          item.result ? h('button', { class: 'text', text: '详情', onclick: () => openDetail(item.result, { party, tree: S.tree }) }) : null,
-          h('button', { class: 'text', text: '重新分析', onclick: () => {
-            S.party = clone(party); S.code = item.seed; $('#code').value = item.seed; changed(true); setPage('inspect'); inspect();
+          item.result ? h('button', { class: 'text', text: '详情', onclick: () => openDetail(item.result, { party, tree: same ? S.tree : null }) }) : null,
+          h('button', { class: 'text', text: same ? '重新分析' : `切换到 ${item.version} 并分析`, onclick: async () => {
+            if (!same && !await switchVersion(item.version, { quiet: true })) return;
+            const p = sanitizeParty(party);
+            if (!p) return toast(`收藏中的角色在 ${S.version} 中不可用。`, true);
+            S.party = p; S.code = item.seed; $('#code').value = item.seed; changed(true); setPage('inspect'); inspect();
           } }),
           h('button', { class: 'icon ghost', 'aria-label': '删除', title: '删除', text: '×', onclick: () => {
             store.set('saved', savedList().filter(x => x.key !== item.key)); updateSavedCount(); renderLibrary(); toast('已删除');
           } }))),
-      item.version && item.version !== cat.version ? h('p', { class: 'err', text: `该收藏来自版本 ${item.version}，与当前 ${cat.version} 不同。` }) : null,
+      !same ? h('p', { class: 'err', text: `该收藏属于 ${versionText(item.version)}，当前为 ${S.version}。详情显示收藏时的结果；重新分析会先切换版本。` }) : null,
       item.result ? h('div', { class: 'seats' }, item.result.players.map((p, i) => h('div', { class: 'seatline' }, h('span', { class: 'badge', text: `P${i + 1}` }), h('b', { text: name(p.hero) }),
         h('span', { class: 'offer' }, p.offer.map((o, k) => h('span', { class: 'relic' + (k === 2 ? ' cost' : ''), text: name(o) })))))) : null,
       h('input', { class: 'note', placeholder: '添加备注…', value: item.note || '', maxlength: 200, onchange: e => {
@@ -848,12 +1237,18 @@ function importSaved() {
         if (all.length >= 300) break;
         const seed = normalizeSeed(x.seed);
         const players = x.party?.players;
-        if (!Array.isArray(players) || !players.length || players.length > 4 || !players.every(p => typeof p === 'string' && Object.hasOwn(cat.data.roster, p))) continue;
-        const party = { players, ascension: clamp(int(x.party.ascension, 0), 0, 10), picks: players.map((_, i) => x.party.picks?.[i] || '') };
-        if (party.picks.some(x => x && (x === 'neows_bones' || !openings(party).includes(x)))) continue;
+        const version = String(x.party?.version || x.version || LEGACY_VERSION);
+        const same = version === S.version;
+        if (!meta.versions.some(v => v.version === version) && !same) continue;
+        if (!Array.isArray(players) || !players.length || players.length > 4 || !players.every(p => typeof p === 'string' && /^[A-Za-z]+$/.test(p) && (!same || Object.hasOwn(cat.data.roster, p)))) continue;
+        const party = { version, players, ascension: clamp(int(x.party.ascension, 0), 0, 10), picks: players.map((_, i) => String(x.party.picks?.[i] || '')) };
+        if (!validUnlocks(x.party, version)) continue;
+        if (x.party.shop_after != null) party.shop_after = x.party.shop_after;
+        setUnlocks(party, levels(x.party));
+        if (party.picks.some(x => x === 'neows_bones' || (same && x && !openings(party).includes(x)))) continue;
         const key = savedKey(seed, party);
         if (all.some(y => y.key === key)) continue;
-        all.push({ key, seed, party, note: String(x.note || '').slice(0, 200), time: x.time || Date.now(), version: x.version || cat.version });
+        all.push({ key, seed, party, note: String(x.note || '').slice(0, 200), time: x.time || Date.now(), version, build: String(x.build || versionInfo(version).build || '') });
         added++;
       }
       store.set('saved', all.slice(0, 300)); updateSavedCount(); renderLibrary(); closeModal();
@@ -863,12 +1258,23 @@ function importSaved() {
 }
 
 /* ───────── 预设 ───────── */
+// 内置示例按当前版本生成。
 function builtinPresets() {
   const hiveBoss = cat.data.maps.Hive?.boss?.[0] || '';
   return [
     { name: '示例：三人全员可选华美发束', note: `对应示例种子 ${EXAMPLE}`, builtin: true,
       party: { players: ['Ironclad', 'Silent', 'Silent'], ascension: 0, picks: ['', '', ''] },
       tree: group('all', [leaf('opening', 'silken_tress', { who: -1 })]) },
+    ...(cat.detailed_rewards ? [{
+      name: '巨大扭蛋开出转经轮', note: '愚者进阶 3，领取后首战获得 12 金币。示例种子 C0100000006V', builtin: true,
+      party: { players: ['Fool'], ascension: 3, picks: ['large_capsule'] },
+      tree: group('all', [leaf('capsule', 'PrayerWheel'), leaf('gold', '12')])
+    }] : []),
+    ...(cat.data.merchant ? [{
+      name: '铁甲首店打折坚毅', note: '首战后进店，坚毅不超过 25 金币。示例种子 ' + EXAMPLE, builtin: true,
+      party: { players: ['Ironclad', 'Silent', 'Silent'], ascension: 0, picks: ['', '', ''] },
+      tree: group('all', [leaf('shopcard', 'TrueGrit', { who: 1, to: 7, on_sale: true, max_price: 25 })])
+    }] : []),
     { name: '双人：第一幕暗港，P2 可选金珍珠', builtin: true,
       party: { players: ['Ironclad', 'Silent'], ascension: 0, picks: ['', ''] },
       tree: group('all', [leaf('map', 'Underdocks'), leaf('opening', 'golden_pearl', { who: 2 })]) },
@@ -878,20 +1284,30 @@ function builtinPresets() {
     { name: '至少两人可选华美发束，排除第二幕首领', note: hiveBoss ? `排除 ${name(hiveBoss)}` : '', builtin: true,
       party: { players: ['Ironclad', 'Silent', 'Defect'], ascension: 0, picks: ['', '', ''] },
       tree: group('all', [group('players', [leaf('opening', 'silken_tress')], 2), group('not', [leaf('boss', hiveBoss, { act: 2 })])]) }
-  ];
+  ].map(p => ({ ...p, version: S.version }));
 }
-function applyPreset(p, quiet) {
-  const players = p.party.players.filter(x => cat.data.roster[x]);
-  if (!players.length) return toast('预设中的角色不可用。', true);
-  S.party = { players, ascension: clamp(int(p.party.ascension, 0), 0, 10), picks: players.map((_, i) => p.party.picks?.[i] || '') };
+async function runExample() {
+  if (!await applyPreset(builtinPresets()[0], true)) return;
+  S.code = EXAMPLE; $('#code').value = EXAMPLE; saveDraft();
+  setPage('inspect'); inspect();
+}
+async function applyPreset(p, quiet) {
+  const want = p.version || p.party?.version || LEGACY_VERSION;
+  if (want !== S.version && !await switchVersion(want, { quiet: true })) return false;
+  if (p.builtin) p = builtinPresets().find(x => x.name === p.name) || p;
+  const party = sanitizeParty(p.party);
+  if (!party) { toast(`预设中的角色在 ${S.version} 中不可用。`, true); return false; }
+  S.party = party;
   S.tree = clone(p.tree);
   changed(true);
-  if (!quiet) { closeModal(); toast(`已载入「${p.name}」`); }
+  if (!quiet) { closeModal(); toast(`已载入「${p.name}」· ${versionText(S.version)}`); }
+  return true;
 }
 function openPresets() {
   const mine = store.get('presets', []);
   const row = (p, i) => h('div', { class: 'preset' },
-    h('div', {}, h('b', { text: p.name }), h('small', { text: [p.party.players.map(name).join(' · '), `进阶 ${p.party.ascension}`, `${countNodes(p.tree)} 项条件`, p.note].filter(Boolean).join(' · ') })),
+    h('div', {}, h('b', {}, p.name, h('span', { class: 'vertag' + (versionInfo(p.version || LEGACY_VERSION).branch === 'public' ? '' : ' beta'), text: versionText(p.version || LEGACY_VERSION) })),
+      h('small', { text: [p.party.players.map(name).join(' · '), `进阶 ${p.party.ascension}`, `${countNodes(p.tree)} 项条件`, p.note, (p.version || LEGACY_VERSION) !== S.version ? '载入时会切换版本' : ''].filter(Boolean).join(' · ') })),
     h('div', { class: 'row' },
       h('button', { text: '载入', onclick: () => applyPreset(p) }),
       p.builtin ? null : h('button', { class: 'icon ghost', 'aria-label': '删除预设', title: '删除', text: '×', onclick: () => {
@@ -907,14 +1323,14 @@ function savePreset() {
   const input = h('input', { placeholder: '例如：双人发束 + 暗港', maxlength: 40, value: '' });
   const save = () => {
     const nameText = input.value.trim() || `预设 ${new Date().toLocaleString('zh-CN')}`;
-    const list = store.get('presets', []).filter(x => x.name !== nameText);
-    list.unshift({ name: nameText, party: clone(S.party), tree: serialize(S.tree), time: Date.now() });
+    const list = store.get('presets', []).filter(x => !(x.name === nameText && (x.version || LEGACY_VERSION) === S.version));
+    list.unshift({ name: nameText, version: S.version, party: partyBody(), tree: serialize(S.tree), time: Date.now() });
     store.set('presets', list.slice(0, 50)); closeModal(); toast('预设已保存');
   };
   input.addEventListener('keydown', e => { if (e.key === 'Enter') save(); });
   modal('保存预设', h('div', { class: 'form' },
     h('label', {}, '名称', input),
-    h('p', { class: 'hint', text: `${S.party.players.map(name).join(' · ')} · 进阶 ${S.party.ascension} · ${countNodes(S.tree)} 项条件。同名预设会被覆盖。` }),
+    h('p', { class: 'hint', text: `${versionText(S.version)} · ${S.party.players.map(name).join(' · ')} · 进阶 ${S.party.ascension} · ${countNodes(S.tree)} 项条件。同版本同名预设会被覆盖。` }),
     h('div', { class: 'row end' }, h('button', { class: 'primary', text: '保存', onclick: save }))));
   setTimeout(() => input.focus(), 30);
 }
@@ -930,9 +1346,196 @@ function openHelp() {
       h('li', { text: '个人条件可指定任一人、全员或某个席位；地图、首领、事件等全队条件对整局生效。' }),
       h('li', { text: '可从断点继续搜索。更改队伍或条件后需重新搜索。' })),
     h('h4', { text: '位置范围' }),
-    h('p', { text: '“第 a–b”包含首尾：卡牌与药水指前 3 场普通战，商店指第 3 栏遗物的出现序列（最多 26），遗物袋指该稀有度的抽取顺序，事件、精英、普通战指本幕队列中的位置。' }),
+    h('p', { text: '“第 a–b”包含首尾。战斗奖励指前 3 场普通战。首店条件按商品栏位查，卡牌 1–2 为攻击、3–4 为技能、5 为能力、6–7 为无色。商店第 3 栏遗物按实际访问次数查。遗物袋、事件、精英和普通战分别按对应队列中的位置查。' }),
+    h('h4', { text: '规则版本' }),
+    h('p', { text: '点击顶部版本号切换主线或 Beta。草稿、预设、收藏和续搜按版本区分。通过 SSH 访问时，可导入自己电脑的版本文件。' }),
     h('h4', { text: '计算前提' }), notesList(),
-    h('h4', { text: '隐私' }), h('p', { text: '所有计算均在本机完成。预设与收藏只保存在当前浏览器。' })));
+    h('h4', { text: '隐私' }), h('p', { text: '计算在运行塔镜的电脑上完成。通过 SSH 预览时，查询会交给开发机。预设与收藏只保存在当前浏览器。' })));
+}
+
+/* ───────── 规则版本 ───────── */
+const unavailable = v => !v || v.available === false || v.supported === false || v.disabled === true || v.data === false;
+const branchName = b => BRANCH[b] || b || '未知分支';
+function versionInfo(v) {
+  return meta.versions.find(x => x.version === v) || (v === cat?.version ? { version: v, branch: cat.branch || meta.branch, build: cat.build || '', label: '' } : { version: v || '?', branch: '', build: '', label: '' });
+}
+function versionText(v) {
+  const i = versionInfo(v);
+  return [i.label || branchName(i.branch), 'v' + i.version, i.build && `构建 ${i.build}`].filter(Boolean).join(' · ');
+}
+function notes() {
+  const details = cat.detailed_rewards ?
+    '支持扭蛋内容、药水名称及金币。查看扭蛋候选不会改变奖励，指定领取后才会计算它的效果。' :
+    '此版本支持药水是否掉落。扭蛋开出的额外遗物效果尚未模拟，领取后的奖励可能有偏差。';
+  const shop = '第三栏遗物按实际访问次数预测，包含问号房开出的商店。' + (cat.data.merchant ?
+    '首店库存按进店前连续 0–3 场普通战计算，不计额外折扣和补货。' : '此版本未提供首店其他商品和价格。');
+  return [['规则版本', `${versionText(S.version)}。不同版本的结果不能互相套用。`], ['开局与奖励', details], ['商店', shop], ...NOTES];
+}
+async function fetchCatalog(version) {
+  const res = await fetch(version ? `/api/catalog?version=${encodeURIComponent(version)}` : '/api/catalog');
+  if (!res.ok) throw await apiError(res);
+  const c = await res.json();
+  if (!c || typeof c.version !== 'string') throw new Error('目录缺少版本号。');
+  if (version && c.version !== version) throw new Error(`服务端返回了 ${c.version} 的数据，与请求的 ${version} 不符，已拒绝套用。`);
+  if (c.data && !c.data.roster && c.roster && !Array.isArray(c.roster)) c.data.roster = c.roster;
+  if (!c.data?.roster || !c.data.maps || !c.names || !Array.isArray(c.solo) || !Array.isArray(c.multi)) throw new Error(`${c.version} 的目录数据不完整。`);
+  return c;
+}
+function applyCatalog(c) {
+  cat = c;
+  if (Array.isArray(c.versions) && c.versions.length) meta.versions = c.versions;
+  if ('detected' in c) meta.detected = c.detected || null;
+  if (c.branch) meta.branch = c.branch;
+  S.version = c.version;
+}
+async function switchVersion(v, opts = {}) {
+  if (S.switching) return false;
+  if (v === S.version) return true;
+  if (controller || S.inspecting) { toast('请先停止当前搜索或分析，再切换版本。', true); return false; }
+  const info = meta.versions.find(x => x.version === v);
+  if (!info) { toast(`服务端不提供 ${v} 的规则数据。`, true); return false; }
+  if (unavailable(info)) { toast(`${versionText(v)} 的数据尚未就绪，暂不可用。`, true); return false; }
+  S.switching = true; updateActions();
+  const btn = $('#version'); btn.classList.add('busy');
+  let next;
+  try { next = await fetchCatalog(v); }
+  catch (e) { toast(`无法载入 ${v}：${e.message}`, true); return false; }
+  finally { S.switching = false; updateActions(); btn.classList.remove('busy'); }
+  saveDraft(); // 先保存旧版本的草稿
+  const carry = { party: clone(S.party), tree: clone(S.tree) };
+  const from = S.version;
+  applyCatalog(next);
+  store.set('version', S.version);
+  let carried = false;
+  const adjusted = [];
+  if (!restoreDraft(S.version)) {
+    // 新版本没有草稿：沿用当前设置，但不可用的角色换成首个可用角色，不可用的条件标红。
+    const hs = heroes();
+    const players = carry.party.players.map((x,i) => {
+      if (Object.hasOwn(cat.data.roster, x)) return x;
+      adjusted.push('P' + (i+1) + ' 的' + name(x) + '不可用，已改为' + name(hs[0]));
+      return hs[0];
+    });
+    if (carry.party.card_unlocks) adjusted.push('该版本按全解锁计算');
+    if (carry.party.shop_after != null) adjusted.push('该版本暂不提供首店库存');
+    S.party = { version: S.version, players, ascension: carry.party.ascension, picks: players.map((_, i) => carry.party.picks?.[i] || '') };
+    S.tree = carry.tree; carried = true;
+  }
+  S.run = null; S.inspected = null; lastTab = 'overview';
+  renderVersion();
+  changed(true);
+  setPage(S.page);
+  if ($('#modal').open && $('#dialogTitle').textContent === '规则版本') openVersions();
+  if (!opts.quiet) {
+    const bad = problems.size;
+    if (bad) adjusted.push(bad + ' 项条件已标红');
+    const note = adjusted.length ? adjusted.join('。') : carried ? '已沿用当前条件' : '已恢复该版本的草稿';
+    toast('从 v' + from + ' 切换到 v' + S.version + '。' + note, adjusted.length > 0);
+  }
+  return true;
+}
+function renderVersion() {
+  const i = versionInfo(S.version);
+  const beta = i.branch !== 'public';
+  const btn = $('#version');
+  btn.classList.toggle('beta', beta);
+  $('#verNum').textContent = S.version;
+  $('#verTag').textContent = i.label || branchName(i.branch);
+  btn.title = `规则版本：${versionText(S.version)}（点击切换）`;
+  const d = meta.local || meta.detected;
+  const mismatch = d && !matchVersion(d) ? '未匹配安装版本 ' + (d.version || d.build || '') + '，当前为手动预览' : d?.version && d.version !== S.version ? '检测到 v' + d.version : '';
+  $('#verline').replaceChildren(
+    h('span', { class: 'dot' + (beta ? ' beta' : '') }),
+    h('span', { text: `当前规则 · ${versionText(S.version)}` }),
+    ...(mismatch ? [h('span', { class: 'warn', text: ` · ${mismatch}` })] : []),
+    h('button', { class: 'text', text: '切换版本', onclick: openVersions }));
+}
+function matchVersion(found) {
+  if (found.matched === null) return null;
+  const num = String(found.version || '').trim().replace(/^v/, '');
+  if (!num && !found.build) return null;
+  const info = meta.versions.find(v => !unavailable(v) && (!num || num === v.version) &&
+    (!found.build || String(v.build) === String(found.build)));
+  return info ? { info, how: found.build ? '构建号' : '版本号' } : null;
+}
+// 仅在浏览器内解析，不上传任何内容。
+function parseInstall(text, filename = '') {
+  const t = String(text || '').replace(/^﻿/, '').trim();
+  const out = { source: '', version: '', build: '', branch: '' };
+  if (!t) throw new Error('内容为空。');
+  if (t.startsWith('{')) {
+    let j;
+    try { j = JSON.parse(t); } catch { throw new Error('JSON 格式无法解析。'); }
+    const find = (o, keys, depth = 0) => {
+      if (!o || typeof o !== 'object' || depth > 4) return '';
+      for (const [k, v] of Object.entries(o)) if (keys.includes(k.toLowerCase()) && (typeof v === 'string' || typeof v === 'number')) return String(v);
+      for (const v of Object.values(o)) { const r = find(v, keys, depth + 1); if (r) return r; }
+      return '';
+    };
+    out.source = 'release_info.json';
+    out.version = find(j, ['version', 'gameversion', 'game_version']).trim().replace(/^v/, '');
+    out.build = (find(j, ['buildid', 'build_id', 'build', 'steambuildid']).match(/^\d+$/) || [''])[0];
+    const branch = find(j, ['branch', 'betakey', 'beta']);
+    out.branch = Object.hasOwn(BRANCH, branch) ? branch : '';
+  } else if (/"AppState"/i.test(t) || /\.acf$/i.test(filename)) {
+    out.source = 'appmanifest_2868840.acf';
+    const appid = /"appid"\s+"(\d+)"/i.exec(t)?.[1];
+    if (!appid) throw new Error('清单缺少应用编号。');
+    if (appid !== '2868840') throw new Error(`这是应用 ${appid} 的清单，不是《杀戮尖塔 2》（2868840）。`);
+    out.build = /"buildid"\s+"(\d+)"/i.exec(t)?.[1] || '';
+    const betas = [...t.matchAll(/"BetaKey"\s+"([^"]*)"/gi)].map(m => m[1]); // 最后一个通常是 MountedConfig（实际安装）
+    out.branch = betas.length ? betas[betas.length - 1] || 'public' : 'public';
+  } else throw new Error('无法识别，请选择 release_info.json 或 appmanifest_2868840.acf。');
+  if (out.version && !/^[a-zA-Z0-9.+-]{1,32}$/.test(out.version)) throw new Error('无法识别该版本号。');
+  if (!out.version && !out.build) throw new Error('文件中没有找到版本号或构建号。');
+  return out;
+}
+function openVersions() {
+  const d = meta.local || meta.detected;
+  const dm = d ? matchVersion(d) : null;
+  const result = h('div', { class: 'importresult', 'aria-live': 'polite' });
+  const showFound = found => {
+    const m = matchVersion(found);
+    const facts = [found.source, found.version && `版本 ${found.version}`, found.build && `构建 ${found.build}`, found.branch && `分支 ${found.branch}`].filter(Boolean).join(' · ');
+    result.replaceChildren(h('p', { class: 'facts', text: `读取到：${facts}` }),
+      m ? h('div', { class: 'row' }, h('span', { class: 'ok', text: `匹配 ${versionText(m.info.version)}（按${m.how}）` }),
+        m.info.version === S.version ? h('span', { class: 'tag', text: '已是当前版本' }) :
+          h('button', { class: 'primary', disabled: unavailable(m.info), text: unavailable(m.info) ? '数据未就绪' : '切换到此版本', onclick: () => switchVersion(m.info.version) }))
+        : h('p', { class: 'err', text: '游戏版本或构建号未匹配。请检查是否已更新，当前计算规则保持不变。' }));
+  };
+  const fail = e => result.replaceChildren(h('p', { class: 'err', text: e.message || String(e) }));
+  const file = h('input', { type: 'file', accept: '.json,.acf,application/json,text/plain', onchange: async e => {
+    const f = e.target.files?.[0]; if (!f) return;
+    if (f.size > 1024 * 1024) return fail(new Error('文件过大，不像版本文件。'));
+    try { showFound(parseInstall(await f.text(), f.name)); } catch (err) { fail(err); }
+    e.target.value = '';
+  } });
+  const paste = h('textarea', { class: 'paste', rows: 4, placeholder: '或粘贴文件内容（例如在 SSH 终端中 cat 出的内容）', spellcheck: 'false' });
+  const option = v => {
+    const off = unavailable(v), on = v.version === S.version;
+    const tags = [on && '当前', d && dm?.info.version === v.version && '已检测'].filter(Boolean);
+    return h('button', { class: 'vopt' + (on ? ' on' : '') + (v.branch === 'public' ? '' : ' beta'), disabled: off || controller || S.inspecting ? true : false, 'aria-pressed': String(on),
+      onclick: () => { if (!on) switchVersion(v.version); } },
+      h('span', { class: 'vmain' }, h('b', { text: v.version }), h('span', { text: v.label || '' })),
+      h('small', { text: [branchName(v.branch), v.build ? `构建 ${v.build}` : '', off ? '数据未就绪' : ''].filter(Boolean).join(' · ') }),
+      tags.length ? h('span', { class: 'vtags' }, tags.map(t => h('em', { text: t }))) : null);
+  };
+  modal('规则版本', h('div', { class: 'versions' },
+    h('p', { class: 'hint first', text: '选择用于计算的游戏版本。不同版本的角色、遗物池、事件与随机规则不同，结果不能跨版本套用。选择会保存在本机浏览器。' }),
+    h('div', { class: 'vlist' }, meta.versions.length ? meta.versions.map(option) : h('p', { class: 'empty', text: '服务端没有提供版本列表。' })),
+    h('section', { class: 'card source' },
+      h('h4', { text: meta.local ? '预览脚本检测到的本机版本' : '运行塔镜的电脑' }),
+      d ? h('p', {}, `检测到 ${[d.version, d.branch && branchName(d.branch), d.build && '构建 ' + d.build].filter(Boolean).join(' · ')}`,
+        dm ? (dm.info.version === S.version ? h('span', { class: 'tag', text: '与当前一致' }) : h('button', { class: 'text', text: `切换到 ${dm.info.version}`, onclick: () => switchVersion(dm.info.version) })) : h('span', { class: 'warn', text: ' · 不在支持列表中' }))
+        : h('p', { text: '服务端没有检测到游戏安装。' }),
+      h('p', { class: 'hint', text: meta.local ? '仅从启动预览的电脑读取版本标记，通过 SSH 在开发机上计算。' : '通过 SSH 转发时，自动检测针对远程开发机。可用下方文件匹配自己电脑上的游戏。' })),
+    h('section', { class: 'card source' },
+      h('h4', { text: '用安装文件匹配版本' }),
+      h('p', { class: 'hint', text: '文件只在本浏览器中读取，不会上传。Steam 清单位于 Steam 库的 steamapps/appmanifest_2868840.acf；release_info.json 位于游戏安装目录。' }),
+      h('label', { class: 'filepick' }, h('span', { text: '选择文件…' }), file),
+      paste,
+      h('div', { class: 'row end' }, h('button', { text: '解析粘贴内容', onclick: () => { try { showFound(parseInstall(paste.value)); } catch (err) { fail(err); } } })),
+      result)));
 }
 
 /* ───────── 页面切换 ───────── */
@@ -962,6 +1565,7 @@ function bind() {
   $$('#nav button').forEach(b => b.addEventListener('click', () => setPage(b.dataset.page)));
   $('#level').replaceChildren(...Array.from({ length: 11 }, (_, i) => h('option', { value: String(i), text: i ? `进阶 ${i}` : '无进阶' })));
   $('#level').addEventListener('change', e => { S.party.ascension = int(e.target.value, 0); changed(); });
+  $('#shopAfter').addEventListener('change', e => { S.party.shop_after = int(e.target.value, 1); changed(); });
   $('#workers').replaceChildren(h('option', { value: '0', text: `自动（${cat.workers}）` }), ...Array.from({ length: cat.workers || 1 }, (_, i) => h('option', { value: String(i + 1), text: `${i + 1} 线程` })));
   $('#limit').value = S.settings.limit; $('#budget').value = S.settings.budget; $('#workers').value = String(clamp(S.settings.workers, 0, cat.workers || 1)); $('#start').value = S.settings.start || '';
   ['limit', 'budget', 'workers', 'start'].forEach(id => $('#' + id).addEventListener('change', readSettings));
@@ -982,26 +1586,55 @@ function bind() {
   $('#close').addEventListener('click', closeModal);
   $('#modal').addEventListener('click', e => { if (e.target === e.currentTarget) closeModal(); });
   window.addEventListener('beforeunload', e => { if (controller) { e.preventDefault(); e.returnValue = ''; } });
-  $('#version').textContent = `原版 v${cat.version}`;
+  $('#version').addEventListener('click', openVersions);
+  $('#checkHistory').addEventListener('click', openHistory);
   readSettings();
 }
 async function boot() {
   try {
-    const res = await fetch('/api/catalog');
-    if (!res.ok) throw await apiError(res);
-    cat = await res.json();
-    if (!cat?.data?.roster || !cat.names) throw new Error('目录数据不完整。');
+    const first = await fetchCatalog('');
+    applyCatalog(first);
+    // The preview script passes only a semantic version and build via the
+    // browser fragment. Fragments are never sent to the HTTP server.
+    const fragment = new URLSearchParams(location.hash.slice(1));
+    const preview = fragment.get('game');
+    const build = fragment.get('build');
+    if (/^\d+\.\d+\.\d+$/.test(preview) && (!build || /^\d+$/.test(build))) {
+      meta.local = { version: preview, build };
+      try { sessionStorage.setItem('spirelens.preview', JSON.stringify(meta.local)); } catch { /* optional */ }
+    } else if (!meta.detected) {
+      try { meta.local = JSON.parse(sessionStorage.getItem('spirelens.preview') || 'null'); } catch { /* optional */ }
+    }
+    const marker = meta.local || meta.detected;
+    const installed = marker && matchVersion(marker)?.info.version;
+    const changedInstall = installed && store.get('lastInstall', '') !== installed;
+    const want = (preview || changedInstall) && installed ? installed : store.get('version', null);
+    if (installed) store.set('lastInstall', installed);
+    if (typeof want === 'string' && want !== first.version) {
+      const info = meta.versions.find(v => v.version === want);
+      try {
+        if (!info || unavailable(info)) throw new Error('服务端未提供该版本');
+        applyCatalog(await fetchCatalog(want));
+      } catch (err) { setTimeout(() => toast(`无法载入上次使用的 ${want}（${err.message}），已改用 ${first.version}。`, true), 300); }
+    }
   } catch (e) {
     $('#workspace').replaceChildren(h('div', { class: 'error-state' }, h('h3', { text: '无法连接本地服务' }),
       h('p', { text: `${e.message || e} · 请确认塔镜程序仍在运行，然后刷新页面。` }), h('button', { text: '重新加载', onclick: () => location.reload() })));
     return;
   }
+  store.set('version', S.version);
   S.tree = defaultTree();
+  S.party.version = S.version;
   loadDraft();
   bind();
+  renderVersion();
   changed(true);
   updateSavedCount();
   const hash = location.hash.slice(1);
   setPage(PAGES[hash] ? hash : 'search');
 }
-boot();
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { leaf, group, evaluate, highlights, serialize, normalizeSeed, parseInstall };
+} else {
+  boot();
+}

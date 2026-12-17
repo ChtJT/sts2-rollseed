@@ -1,0 +1,20 @@
+{
+  "party": {
+    "version": "0.113.1",
+    "players": ["Ironclad", "Silent", "Silent"],
+    "ascension": 0,
+    "shop_after": 1
+  },
+  "start": "CX79FHSKHB1L",
+  "limit": 1,
+  "budget": 1000,
+  "filter": {
+    "kind": "players",
+    "min": 1,
+    "children": [
+      {"kind":"shopcard", "value":"TrueGrit", "on_sale":true, "max_price":25, "from":3, "to":4},
+      {"kind":"shoprelic", "value":"Shovel", "max_price":260, "from":1, "to":2},
+      {"kind":"shoppotion", "value":"WeakPotion", "max_price":50, "from":1, "to":3}
+    ]
+  }
+}

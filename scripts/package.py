@@ -36,6 +36,7 @@ for name in sys.argv[1:] or targets:
         z.write(root / "docs/query.md", "docs/query.md")
         z.write(root / "docs/development.md", "docs/development.md")
         z.write(root / "docs/preview.png", "docs/preview.png")
+        z.write(root / "docs/merchant.png", "docs/merchant.png")
     with zipfile.ZipFile(output) as z:
         assert z.testzip() is None and z.read(dest) == binary.read_bytes()
         if name.startswith("macos"):

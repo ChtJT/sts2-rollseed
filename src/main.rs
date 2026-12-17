@@ -9,7 +9,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 use spirelens::{
-    catalog::{self, DATA},
+    catalog::{self, Version},
+    install,
     search::{Inspection, Plan, Request as Query, max_workers},
 };
 use std::{convert::Infallible, io::Write, process::Command};
@@ -24,11 +25,30 @@ fn bad(message: impl ToString) -> Response {
     error(StatusCode::BAD_REQUEST, message)
 }
 
-fn catalog_json() -> Value {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Select {
+    version: Option<Version>,
+}
+
+async fn catalog_json(
+    query: Result<axum::extract::Query<Select>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Ok(axum::extract::Query(query)) = query else {
+        return bad("未提供该版本的规则，请选择可用版本。");
+    };
+    let detected = install::detect();
+    let version = query
+        .version
+        .or_else(|| detected.as_ref().and_then(|d| d.matched))
+        .unwrap_or_default();
+    let release = version.release();
     let names: Value =
         serde_json::from_str(include_str!("../data/zh.json")).expect("invalid translations");
-    json!({"version":catalog::VERSION,"workers":max_workers(),"data":&*DATA,
-        "names":names,"solo":catalog::options(false),"multi":catalog::options(true),"ancients":catalog::ANCIENTS})
+    Json(json!({"version":version,"branch":release.branch,"build":release.build,
+        "versions":catalog::RELEASES,"detected":detected,"workers":max_workers(),"data":version.data(),
+        "detailed_rewards":version.detailed_rewards(),
+        "names":names,"solo":catalog::options(false),"multi":catalog::options(true),"ancients":catalog::ANCIENTS})).into_response()
 }
 async fn inspect(body: Result<Json<Inspection>, JsonRejection>) -> Response {
     let query = match body {
@@ -120,7 +140,16 @@ fn routes() -> Router {
             "/tower.svg",
             get(|| async { asset("image/svg+xml", include_str!("../web/tower.svg")) }),
         )
-        .route("/api/catalog", get(|| async { Json(catalog_json()) }))
+        .route(
+            "/history.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/history.js"),
+                )
+            }),
+        )
+        .route("/api/catalog", get(catalog_json))
         .route("/api/search", post(search))
         .route("/api/inspect", post(inspect))
         .layer(DefaultBodyLimit::max(65536))
@@ -152,8 +181,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match flag.as_str() {
             "--no-browser" => open = false,
             "--port" => port = args.next().ok_or("请指定端口")?.parse()?,
+            "detect" => {
+                println!(
+                    "{}",
+                    json!({"detected":install::detect(),"versions":catalog::RELEASES})
+                );
+                return Ok(());
+            }
             "inspect" | "search" => {
-                let file = std::fs::read(args.next().ok_or("请指定 JSON 文件")?)?;
+                let path = args.next().ok_or("请指定 JSON 文件")?;
+                let file = if path == "-" {
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    std::io::stdin().take(65537).read_to_end(&mut bytes)?;
+                    if bytes.len() > 65536 {
+                        return Err("输入不能超过 64 KiB".into());
+                    }
+                    bytes
+                } else {
+                    std::fs::read(path)?
+                };
                 if flag == "inspect" {
                     let input: Inspection = serde_json::from_slice(&file)?;
                     println!("{}", input.inspect()?);
@@ -173,7 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "spirelens [--port 52784] [--no-browser]\nspirelens inspect <file.json>\nspirelens search <file.json>"
+                    "spirelens [--port 52784] [--no-browser]\nspirelens detect\nspirelens inspect <file.json>\nspirelens search <file.json>"
                 );
                 return Ok(());
             }
