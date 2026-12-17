@@ -86,7 +86,7 @@ def compare_cli(cli, game, number, build_id):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check-cli", type=Path, help="Compare sts2-cli/lib/sts2.dll with the game")
+    parser.add_argument("--check-cli", type=Path, help="Compare lib/sts2.dll in the given directory with the game")
     args = parser.parse_args()
     number, build_id, game = detect()
     if args.check_cli:

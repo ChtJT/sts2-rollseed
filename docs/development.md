@@ -4,7 +4,13 @@
 
 开发机只需 Rust、Cargo、Clippy、原生链接器和 Python 3.9+。在项目目录执行 `scripts/verify.sh`，Windows 使用 `scripts/verify.ps1`。验证脚本不要求安装游戏。若使用 rustup 且非交互 SSH 未加载 Cargo，可先运行 `export PATH="$HOME/.cargo/bin:$PATH"`。
 
-开发机版本放在远端家目录的 sts2-seed 下。执行 `./scripts/remote-preview.sh SSH别名`，再打开脚本打印的地址。程序和计算均在远端，浏览器经本地回环端口访问，Ctrl+C 退出。第二个参数可以指定空闲端口。若本机有 Python 3，脚本会尝试从 Steam 库读版本标记，在打印的预览地址片段中带上版本和构建号。复制完整地址即可按本机安装版本预览。文件路径、玩家信息和原始文件不会传给开发机。没有 Python 也能手动切换版本。
+在远端先完成 release 构建。执行 `./scripts/remote-preview.sh SSH别名`，再打开脚本打印的地址。程序和计算均在远端，浏览器经本地回环端口访问，Ctrl+C 退出。第二个参数指定端口，第三个选择 `desktop` 或 `serve`。第四个参数可指定项目目录，优先于环境变量 `SPIRELENS_REMOTE_DIR`，默认是远端用户家目录下的 `sts2-seed`。支持绝对路径或相对家目录的路径。示例用克隆仓库的默认目录名。
+
+```sh
+./scripts/remote-preview.sh devbox 52784 serve sts2-rollseed
+```
+
+若本机有 Python 3，脚本会尝试从 Steam 库读版本标记，在打印的预览地址片段中带上版本和构建号。复制完整地址即可按本机安装版本预览。文件路径、玩家信息和原始文件不会传给开发机。没有 Python 也能手动切换版本。
 
 如果安装了 Node.js，验证脚本还会运行浏览器条件、历史记录和自动续搜的逻辑测试。自动续搜用虚拟时间核对 10 分钟边界、限流退避、突然断线、断点回绕及取消。需要完整浏览器回归时，可在已安装 Playwright 和 Chromium 的开发机执行 `node tests/service-ui.cjs`。可用 `PLAYWRIGHT_CORE` 指定 playwright-core 模块路径，`CHROMIUM` 指定浏览器路径。测试只连接临时回环服务。
 
@@ -12,10 +18,10 @@
 
 原生程序使用 `spirelens detect` 输出匹配结果和当前支持的版本列表。通过 `STS2_DIR` 可以显式指定包含 release_info.json 的游戏目录或 Mac 的应用包。通过 `STEAM_DIR` 可以指定 Steam 根目录。显式设置优先。自动检测只读 Steam 库列表、游戏清单和发行元数据。安装版本未知或标记冲突时，`detected.matched` 为 null。
 
-正在维护外部 sts2-cli 的开发者可用以下命令比对程序集。只有显式调用该脚本的检查选项才会读取 DLL 并在本机计算 SHA-256。脚本不会加载、复制或替换程序集。文件不同可能来自补丁、平台或构建差异，需独立核实，不能直接合并样本。
+如有其他验证工具，可用以下命令将指定目录中的 `lib/sts2.dll` 与本机安装的程序集比对。只有显式调用该脚本的检查选项才会读取 DLL 并在本机计算 SHA-256。脚本不会加载、复制或替换程序集。文件不同可能来自补丁、平台或构建差异，需独立核实，不能直接合并样本。
 
 ```sh
-python3 scripts/preview-version.py --check-cli ../sts2-cli
+python3 scripts/preview-version.py --check-cli /path/to/verification-tool
 ```
 
 有 Node.js 的开发者还可以直接核对单个历史文件，或运行无游戏的浏览器解析逻辑测试。
@@ -54,6 +60,6 @@ python3 scripts/package.py
 | [LLVM-MinGW 20261215 UCRT Ubuntu x64](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215) | 7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be |
 | [Zig 0.14.1 Linux x64](https://ziglang.org/download/0.14.1/release-notes.html) | 24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c |
 
-Windows 使用 UCRT 目标并静态链接 unwind。macOS 使用 Rust LLD 和 Zig 的 libSystem 链接声明，部署目标为 11.0。分发前仍应在原生平台测试，核对工具链和依赖声明，再按所选发布渠道签名。当前内部包没有 Windows 发行证书或 Apple 开发者签名、公证。
+Windows 使用 UCRT 目标并静态链接 unwind。macOS 使用 Rust LLD 和 Zig 的 libSystem 链接声明，部署目标为 11.0。分发前仍应在原生平台测试，核对工具链和依赖声明，再按所选发布渠道签名。当前构建未做 Windows 发行签名或 Apple 签名、公证。
 
 v0.2.0 的命令行和 HTTP 接口测试已在 Linux x64、Apple 芯片 Mac、Rosetta 下的 Mac x64 和 Wine 10 下的 Windows x64 程序上执行。每次检查安装标记、三套版本、1–4 人、36 个基本条件以及扭蛋和首店的组合查询。尚未在独立的 Intel Mac 或原生 Windows 桌面运行。浏览器测试使用 Chromium，覆盖版本切换、草稿、收藏、价格上限、续搜和窄屏视图。

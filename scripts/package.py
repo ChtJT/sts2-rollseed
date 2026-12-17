@@ -30,6 +30,7 @@ for name in sys.argv[1:] or targets:
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as z:
         z.write(binary, dest)
         z.write(root / "README.md", "README.md")
+        z.write(root / "LICENSE", "LICENSE")
         z.write(root / "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md")
         for path in sorted((root / "examples").glob("*.json")):
             z.write(path, "examples/" + path.name)

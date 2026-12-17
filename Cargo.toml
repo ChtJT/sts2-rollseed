@@ -4,6 +4,9 @@ version = "1.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Offline seed search and inspection for solo and co-op Slay the Spire 2 runs"
+license = "MIT"
+repository = "https://github.com/ChtJT/sts2-rollseed"
+homepage = "https://sts2-seed.cjanus.top/"
 publish = false
 
 [dependencies]
