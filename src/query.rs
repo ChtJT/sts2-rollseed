@@ -350,25 +350,36 @@ impl Rule {
     }
 
     // Reorder siblings only, preserving logical scopes and search order.
-    pub(crate) fn prioritize(&mut self) {
+    pub(crate) fn prioritize(&mut self, version: Version) {
         for child in &mut self.children {
-            child.prioritize();
+            child.prioritize(version);
         }
         if matches!(self.kind, All | Any | Players) {
-            self.children.sort_by_key(Self::cost);
+            // An AND can reject a seed with one rare store predicate.
+            // In an OR, frequent rewards are better early positive matches.
+            let early_shops = version.split_shuffle() && self.kind != Any;
+            self.children.sort_by_key(|child| child.cost(early_shops));
         }
     }
-    fn cost(&self) -> u8 {
+    fn cost(&self, early_shops: bool) -> u8 {
         match self.kind {
             Map => 0,
             Opening => 1,
+            Shop if early_shops && self.to <= 3 => 2,
+            ShopRelic if early_shops => 3,
+            Card | Potion | Gold if early_shops && self.to > 1 => 4,
             Card | Potion | Gold | ShopPotion => 2,
-            Event if self.act == 1 => 3,
-            Chest | ShopRelic => 3,
-            Shop | Relic | Capsule => 4,
-            ShopCard => 6,
-            All | Any | Players | Not => self.children.iter().map(Self::cost).min().unwrap_or(5),
-            _ => 5,
+            Event if self.act == 1 => 5,
+            Chest | ShopRelic => 5,
+            Shop | Relic | Capsule => 6,
+            ShopCard => 8,
+            All | Any | Players | Not => self
+                .children
+                .iter()
+                .map(|c| c.cost(false))
+                .min()
+                .unwrap_or(7),
+            _ => 7,
         }
     }
 
@@ -491,6 +502,9 @@ impl Rule {
         match self.kind {
             Opening => r.offer(i).contains(&self.value.as_str()),
             Capsule => r.capsule(i).contains(&self.value.as_str()),
+            ShopRelic if self.from == 3 && self.max_price.is_none() => {
+                r.shop_order(i, 1)[0] == self.value
+            }
             ShopCard | ShopPotion | ShopRelic => {
                 let section = match self.kind {
                     ShopCard => Section::Cards,
@@ -504,7 +518,7 @@ impl Rule {
                         && self.max_price.is_none_or(|price| a.cost <= price)
                 })
             }
-            Shop => self.window(r.shop_order(i)),
+            Shop => self.window(r.shop_order(i, self.to)),
             Relic => self.window(&r.bags(i)[self.tier.as_str()]),
             Card | Potion | Gold => {
                 let id = self.value.as_str();

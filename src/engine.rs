@@ -165,6 +165,21 @@ fn shuffled(version: Version, rng: &mut Dice, pool: &'static [String]) -> Vec<Id
     ids
 }
 
+const MAX_BAG: usize = 64;
+
+/// Yield the tail of a beta Fisher-Yates shuffle in draw order. When a
+/// position leaves the active prefix its previous value is never read again.
+fn tail(items: &'static [String], mut rng: Dice) -> impl Iterator<Item = Id> {
+    debug_assert!(items.len() <= MAX_BAG);
+    let mut order: [u8; MAX_BAG] = std::array::from_fn(|i| i as u8);
+    (0..items.len()).rev().map(move |last| {
+        let index = rng.index(last + 1);
+        let id = items[order[index] as usize].as_str();
+        order[index] = order[last];
+        id
+    })
+}
+
 // Standard, fully unlocked game. Six shared rarity queues precede four
 // personal queues per seat. On main the costs are the sums of (length - 1).
 fn upfront(seed: u64, players: usize, version: Version) -> Dice {
@@ -492,8 +507,13 @@ impl<'a> Run<'a> {
     pub fn bags(&self, i: usize) -> &Bags {
         self.inventories[i].get_or_init(|| inventory(self.seed, self.party, i))
     }
-    pub(crate) fn shop_order(&self, i: usize) -> &[Id] {
-        if !self.party.version.split_shuffle() || self.inventories[i].get().is_some() {
+    pub(crate) fn shop_order(&self, i: usize, to: usize) -> &[Id] {
+        if !self.party.version.split_shuffle()
+            || self.inventories[i].get().is_some()
+            || self.shop_orders[i]
+                .get()
+                .is_some_and(|seen| seen.len() < to)
+        {
             return &self.bags(i)["Shop"];
         }
         self.shop_orders[i].get_or_init(|| {
@@ -501,7 +521,11 @@ impl<'a> Run<'a> {
             let mut rng = upfront(self.seed, i, version);
             rng.skip(3); // One child shuffle per non-shop rarity.
             let deck = &version.data().roster[&self.party.players[i]];
-            let mut order = shuffled(version, &mut rng, &deck.bags["Shop"]);
+            let items = &deck.bags["Shop"];
+            if to <= 3 && items.len() <= MAX_BAG {
+                return tail(items, Dice::new(rng.draw())).take(3).collect();
+            }
+            let mut order = shuffled(version, &mut rng, items);
             order.reverse();
             order
         })
@@ -518,7 +542,6 @@ impl<'a> Run<'a> {
         let deck = &self.party.version.data().roster[&self.party.players[seat]].bags;
         let skip = usize::from(tiers[0] == tiers[1]);
         let eligible = |id: &str| !excluded.iter().any(|x| x == id);
-        const MAX_BAG: usize = 64;
         if self.inventories[seat].get().is_some()
             || !self.party.version.split_shuffle()
             || TIERS.iter().any(|&t| deck[t].len() > MAX_BAG)
@@ -539,22 +562,11 @@ impl<'a> Run<'a> {
         let uncommon = initial.draw();
         let seeds = [initial.draw(), uncommon, initial.draw()];
         let mut special = Dice::new(initial.draw());
-        let draw = |tier: usize, mut n: usize| {
-            let mut rng = Dice::new(seeds[tier]);
-            let items = &deck[TIERS[tier]];
-            let mut order: [u8; MAX_BAG] = std::array::from_fn(|i| i as u8);
-            for last in (0..items.len()).rev() {
-                let index = rng.index(last + 1);
-                let id = items[order[index] as usize].as_str();
-                order[index] = order[last];
-                if eligible(id) {
-                    if n == 0 {
-                        return id;
-                    }
-                    n -= 1;
-                }
-            }
-            unreachable!("no eligible merchant relic")
+        let draw = |tier: usize, n: usize| {
+            tail(&deck[TIERS[tier]], Dice::new(seeds[tier]))
+                .filter(|id| eligible(id))
+                .nth(n)
+                .expect("eligible merchant relic")
         };
         let shop = &deck["Shop"];
         [
@@ -672,7 +684,12 @@ mod tests {
                     assert!(lazy.stages[act..].iter().all(|s| s.get().is_none()));
                 }
                 for i in 0..size {
-                    assert_eq!(lazy.shop_order(i), full.bags(i)["Shop"]);
+                    let shops = &full.bags(i)["Shop"];
+                    let preview = Run::new(&seed, &party);
+                    for n in [1, 3, 2, 4, 1, shops.len()] {
+                        assert_eq!(&preview.shop_order(i, n)[..n], &shops[..n]);
+                    }
+                    assert_eq!(lazy.shop_order(i, shops.len()), shops);
                     if version.split_shuffle() {
                         assert!(lazy.inventories[i].get().is_none());
                     }

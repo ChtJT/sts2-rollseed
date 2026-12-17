@@ -147,7 +147,7 @@ impl Scan {
         if q.compact {
             q.filter.collect_groups(&mut groups);
         }
-        q.filter.prioritize();
+        q.filter.prioritize(q.party.version);
         let base = Counter::parse(&q.start)?;
         Ok(Self {
             request: q,
