@@ -1,5 +1,6 @@
 //! Fully offline, deterministic model of versioned standard runs.
 pub mod catalog;
+pub mod effects;
 pub mod engine;
 mod estimate;
 mod fast;

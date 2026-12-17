@@ -153,7 +153,24 @@ pub(crate) fn roll(b: u64) -> u64 {
 #[derive(Clone)]
 pub struct Dice([u64; 4]);
 
+/// The game's NextDouble discards the low eleven bits *before* scaling.
+#[inline]
+pub(crate) fn unit(word: u64) -> f64 {
+    (word >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+}
+
+#[inline]
+pub(crate) fn rank(word: u64, n: usize) -> usize {
+    debug_assert!(n > 0);
+    (unit(word) * n as f64) as usize
+}
+
 impl Dice {
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> [u64; 4] {
+        self.0
+    }
+
     pub fn new(mut seed: u64) -> Self {
         Self(std::array::from_fn(|_| {
             seed = seed.wrapping_add(GAMMA);
