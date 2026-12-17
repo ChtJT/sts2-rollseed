@@ -405,6 +405,25 @@ impl<'a> Run<'a> {
             chests: OnceCell::new(),
         }
     }
+    pub(crate) fn code(&self) -> &str {
+        self.code
+    }
+
+    /// 1-based positions after the initial event was consumed. Static checks
+    /// do not know a future player's gold, health or inventory.
+    pub fn event_position(&self, act: usize, event: &str, effective: bool) -> Option<usize> {
+        if !(1..=3).contains(&act) {
+            return None;
+        }
+        let data = self.party.version.data();
+        let ancient = (effective && act == 3).then(|| self.act(act).ancient);
+        self.events(act)
+            .iter()
+            .filter(|id| !effective || data.event_allowed(id, act, self.party.multi(), ancient))
+            .position(|&id| id == event)
+            .map(|i| i + 1)
+    }
+
     pub fn map(&self) -> Id {
         first(self.seed)
     }
@@ -646,6 +665,58 @@ impl<'a> Run<'a> {
             "players":players,"acts":acts,"groups":groups});
         if self.party.players.len() > STANDARD_SEATS {
             out["simulation"] = json!(true);
+        }
+        out
+    }
+    /// Rich conditional results are opt-in for inspection. Never multiply
+    /// search result payloads by all the options a player didn't take.
+    pub fn detailed(&self) -> serde_json::Value {
+        use crate::effects::{events::BRANCHES, gates};
+        use serde_json::json;
+        let mut out = self.summary();
+        if self.party.version != Version::Beta115 {
+            return out;
+        }
+        for i in 0..self.party.players.len() {
+            let seat = self.seat(i).expect("checked player");
+            let opening: Vec<_> = self
+                .offer(i)
+                .iter()
+                .filter_map(|id| seat.opening(id))
+                .collect();
+            let after = opening
+                .iter()
+                .find(|x| crate::effects::same_id(x.root, self.party.pick(i)))
+                .map_or(0, |x| x.delta.g);
+            let mut ancients = Vec::new();
+            for act in [2, 3] {
+                let name = self.act(act).ancient;
+                let Some(offer) = seat.ancient(name, act, &[]) else {
+                    continue;
+                };
+                let mut row = json!({"act":act,"offer":offer,"gates":gates(offer.ancient)});
+                if offer.options.contains(&"DISTINGUISHED_CAPE") {
+                    row["g"] = json!(after);
+                    row["cape"] = json!(seat.cape(after));
+                }
+                ancients.push(row);
+            }
+            let mut branches = Vec::new();
+            for b in BRANCHES {
+                let Some(effective) = self.event_position(1, b.event, true) else {
+                    continue;
+                };
+                if b.stream == "stateful" {
+                    continue;
+                }
+                branches.push(
+                    json!({"event":b.event,"branch":b.branch,"effective":effective,
+                    "raw":self.event_position(1,b.event,false),"items":seat.event_outcome(b)}),
+                );
+            }
+            branches.sort_by_key(|x| x["effective"].as_u64());
+            let finals: Vec<_> = opening.iter().flat_map(|o| o.final_curses()).collect();
+            out["players"][i]["effects"] = json!({"opening":opening,"bone_curses":finals,"ancients":ancients,"events":branches});
         }
         out
     }

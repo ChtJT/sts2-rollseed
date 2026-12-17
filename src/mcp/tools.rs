@@ -169,6 +169,7 @@ pub(super) fn prepare(name: &str, args: Value) -> Result<Job, String> {
             let request = Request {
                 party: q.party,
                 filter: q.filter,
+                spec: None,
                 start: q.start,
                 limit: q.limit,
                 budget: q.budget,

@@ -12,3 +12,4 @@ mod prefilter;
 pub mod query;
 pub mod rng;
 pub mod search;
+pub mod spec;

@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 mod ancient;
+mod catalog;
+pub use catalog::{catalog, lookup, offer_ids};
+pub use opening::Step;
+pub mod events;
 pub use ancient::{ANCIENTS, MAX_OFFSET, Offer, gates};
 mod opening;
 pub use opening::{Group, Outcome};
@@ -112,6 +116,12 @@ impl Seat {
     /// Predict the effect conditional on this choice being present. Callers
     /// intersect with the actual opening before treating it as a search hit.
     pub fn opening(self, key: &str) -> Option<Outcome> {
+        self.opening_from(key, None)
+    }
+
+    /// A chosen starter affects New Leaf, including the nested Bone roll.
+    /// An unavailable starter is not interchangeable with the default card.
+    pub fn opening_from(self, key: &str, source: Option<&str>) -> Option<Outcome> {
         let id = DATA.neow.iter().copied().find(|k| same_id(k, key))?;
         if (!self.multi && id == "MASSIVE_SCROLL")
             || (self.multi && matches!(id, "WINGED_BOOTS" | "SILVER_CRUCIBLE"))
@@ -119,8 +129,15 @@ impl Seat {
         {
             return None;
         }
+        let from = match source {
+            Some(src) if src != "*" => Some(DATA.deck[self.hero].iter().copied().find(|item| {
+                src.strip_suffix('*')
+                    .map_or_else(|| *item == src, |prefix| item.starts_with(prefix))
+            })?),
+            _ => None,
+        };
         let mut streams = Streams::new(self, Delta::default());
-        Some(opening::resolve(self, &mut streams, id, None))
+        Some(opening::resolve(self, &mut streams, id, from))
     }
 }
 

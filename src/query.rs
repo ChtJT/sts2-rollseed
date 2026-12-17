@@ -297,7 +297,7 @@ impl Rule {
         }
     }
 
-    fn check(
+    pub(crate) fn check(
         &self,
         p: &Party,
         bound: bool,

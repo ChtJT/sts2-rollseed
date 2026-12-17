@@ -1,0 +1,297 @@
+use super::{Kind, Rule, Run, drill};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Truth {
+    Yes,
+    No,
+    Unknown,
+}
+impl From<bool> for Truth {
+    fn from(v: bool) -> Self {
+        if v { Self::Yes } else { Self::No }
+    }
+}
+impl Truth {
+    fn negate(self) -> Self {
+        match self {
+            Self::Yes => Self::No,
+            Self::No => Self::Yes,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+    fn at_least(items: impl Iterator<Item = Self>, k: usize) -> Self {
+        let (mut known, mut unknown) = (0, 0);
+        for t in items {
+            match t {
+                Self::Yes => known += 1,
+                Self::Unknown => unknown += 1,
+                Self::No => {}
+            }
+            if known >= k {
+                return Self::Yes;
+            }
+        }
+        if known + unknown >= k {
+            Self::Unknown
+        } else {
+            Self::No
+        }
+    }
+    fn all(items: impl Iterator<Item = Self>) -> Self {
+        Self::at_least(items.map(Self::negate), 1).negate()
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Expr {
+    pub path: String,
+    pub form: Form,
+}
+#[derive(Debug)]
+pub(super) enum Form {
+    Classic(Rule),
+    All(Vec<Expr>),
+    Any(Vec<Expr>),
+    Not(Box<Expr>),
+    Seats {
+        mask: u8,
+        k: usize,
+        parts: Vec<Expr>,
+    },
+    Cover {
+        distinct: bool,
+        parts: Vec<Expr>,
+    },
+    Advanced(Box<drill::Check>),
+}
+
+pub(super) fn leaf(kind: Kind, value: &str) -> Rule {
+    Rule {
+        kind,
+        value: value.to_string(),
+        who: 0,
+        act: 1,
+        from: 1,
+        to: 1,
+        tier: "Common".into(),
+        min: 1,
+        max_price: None,
+        on_sale: false,
+        children: vec![],
+    }
+}
+pub(super) fn group(kind: Kind, children: Vec<Rule>) -> Rule {
+    Rule {
+        children,
+        ..leaf(kind, "")
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Evidence {
+    pub certain: BTreeSet<String>,
+    pub gated: Vec<Value>,
+    pub witnesses: Vec<Value>,
+    pub seats: BTreeMap<String, BTreeSet<usize>>,
+}
+
+fn seats(r: &Run<'_>, mask: u8) -> impl Iterator<Item = usize> {
+    (0..r.party.players.len()).filter(move |i| mask == 0 || mask & (1 << i) != 0)
+}
+
+// For up to four players an occupancy bitset covers every assignment and
+// avoids factorial backtracking. Unknown rows can establish possibility only.
+fn cover(parts: &[Expr], r: &Run<'_>, distinct: bool) -> Truth {
+    if !distinct {
+        return Truth::all(
+            parts
+                .iter()
+                .map(|e| Truth::at_least(seats(r, 0).map(|i| e.eval(r, Some(i))), 1)),
+        );
+    }
+    let mut yes = 1u32;
+    let mut possible = 1u32;
+    let n = r.party.players.len();
+    for e in parts {
+        let (mut sure, mut maybe) = (0, 0);
+        for i in 0..n {
+            let t = e.eval(r, Some(i));
+            if t == Truth::No {
+                continue;
+            }
+            let bit = 1 << i;
+            for assigned in 0..(1 << n) {
+                if assigned & bit != 0 {
+                    continue;
+                }
+                if possible & (1 << assigned) != 0 {
+                    maybe |= 1 << (assigned | bit);
+                }
+                if t == Truth::Yes && yes & (1 << assigned) != 0 {
+                    sure |= 1 << (assigned | bit);
+                }
+            }
+        }
+        if maybe == 0 {
+            return Truth::No;
+        }
+        (yes, possible) = (sure, maybe);
+    }
+    if yes != 0 { Truth::Yes } else { Truth::Unknown }
+}
+
+impl Expr {
+    pub fn new(path: &str, form: Form) -> Self {
+        Self {
+            path: path.to_owned(),
+            form,
+        }
+    }
+    pub fn eval(&self, r: &Run<'_>, seat: Option<usize>) -> Truth {
+        match &self.form {
+            Form::Classic(v) => v.eval(r, seat).into(),
+            Form::All(v) => Truth::all(v.iter().map(|e| e.eval(r, seat))),
+            Form::Any(v) => Truth::at_least(v.iter().map(|e| e.eval(r, seat)), 1),
+            Form::Not(e) => e.eval(r, seat).negate(),
+            Form::Seats { mask, k, parts } => Truth::at_least(
+                seats(r, *mask).map(|i| Truth::all(parts.iter().map(|e| e.eval(r, Some(i))))),
+                *k,
+            ),
+            Form::Cover { parts, distinct } => cover(parts, r, *distinct),
+            Form::Advanced(v) => v.eval(r, seat),
+        }
+    }
+
+    /// (necessary predicate, equivalent). A less restrictive test is safe
+    /// under conjunction. Negating that test would drop valid candidates.
+    pub fn project(&self) -> (Option<Rule>, bool) {
+        match &self.form {
+            Form::Classic(rule) => (Some(rule.clone()), true),
+            Form::Advanced(c) => (c.anchor(), false),
+            Form::Not(expr) => {
+                let (v, exact) = expr.project();
+                if exact {
+                    (v.map(|x| group(Kind::Not, vec![x])), true)
+                } else {
+                    (None, false)
+                }
+            }
+            Form::All(parts)
+            | Form::Any(parts)
+            | Form::Seats { parts, .. }
+            | Form::Cover { parts, .. } => {
+                let any = matches!(self.form, Form::Any(_));
+                let mut exact = true;
+                let mut rules = Vec::new();
+                for part in parts {
+                    let (r, complete) = part.project();
+                    exact &= complete;
+                    match r {
+                        Some(r) => rules.push(r),
+                        None if any => return (None, false),
+                        None => {}
+                    }
+                }
+                if rules.is_empty() {
+                    return (None, false);
+                }
+                if let Form::Seats { mask, k, .. } = self.form {
+                    // Named seats retain their identity on personal leaves.
+                    if mask.count_ones() == 1 {
+                        fn bind(rule: &mut Rule, who: i8) {
+                            if rule.personal() {
+                                rule.who = who;
+                            }
+                            for node in &mut rule.children {
+                                bind(node, who)
+                            }
+                        }
+                        for r in &mut rules {
+                            bind(r, mask.trailing_zeros() as i8 + 1);
+                        }
+                    } else if k == 1
+                        && mask == 0
+                        && rules.len() == 1
+                        && rules[0].personal()
+                        && rules[0].who == 0
+                    {
+                        return (rules.pop(), exact);
+                    } else {
+                        let mut r = group(Kind::Players, rules);
+                        r.min = k;
+                        return (Some(r), exact && mask == 0);
+                    }
+                }
+                if matches!(self.form, Form::Cover { .. }) {
+                    return (None, false);
+                }
+                if rules.len() == 1 {
+                    return (rules.pop(), exact);
+                }
+                (
+                    Some(group(if any { Kind::Any } else { Kind::All }, rules)),
+                    exact,
+                )
+            }
+        }
+    }
+
+    pub fn trace(&self, r: &Run<'_>, seat: Option<usize>, ev: &mut Evidence) {
+        if self.eval(r, seat) != Truth::Yes {
+            return;
+        }
+        match &self.form {
+            Form::Any(parts) | Form::All(parts) => {
+                for item in parts {
+                    item.trace(r, seat, ev);
+                }
+            }
+            Form::Seats { mask, parts, .. } => {
+                for i in seats(r, *mask) {
+                    if parts.iter().all(|p| p.eval(r, Some(i)) == Truth::Yes) {
+                        ev.seats.entry(self.path.clone()).or_default().insert(i + 1);
+                        for part in parts {
+                            part.trace(r, Some(i), ev);
+                        }
+                    }
+                }
+            }
+            Form::Cover { parts, .. } => {
+                for part in parts {
+                    for i in seats(r, 0) {
+                        if part.eval(r, Some(i)) == Truth::Yes {
+                            ev.seats.entry(part.path.clone()).or_default().insert(i + 1);
+                            part.trace(r, Some(i), ev);
+                        }
+                    }
+                }
+            }
+            _ => {
+                let requires = match &self.form {
+                    Form::Advanced(c) => {
+                        if let Some(result) = c.witness(r, seat) {
+                            ev.witnesses.push(
+                                json!({"path":self.path,"seat":seat.map(|i|i+1),"result":result}),
+                            );
+                        }
+                        c.requires(r, seat)
+                    }
+                    Form::Classic(v) if v.kind == Kind::EventStatic => {
+                        drill::event_requirements(r, &v.value)
+                    }
+                    _ => vec![],
+                };
+                if requires.is_empty() {
+                    ev.certain.insert(self.path.clone());
+                } else {
+                    ev.certain.remove(&self.path);
+                    ev.gated.push(
+                        json!({"path":self.path,"seat":seat.map(|i|i+1),"requires":requires}),
+                    );
+                }
+            }
+        }
+    }
+}

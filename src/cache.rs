@@ -31,6 +31,11 @@ static ENGINE: LazyLock<Key> = LazyLock::new(|| {
     let mut hash = Sha256::new();
     hash.update(env!("CARGO_PKG_VERSION"));
     hash.update([SCHEMA]);
+    hash.update(include_bytes!("../data/effects115.json"));
+    // Increment with spec semantics between releases. Hash the published
+    // data itself, never compile the Rust sources into a shipped binary.
+    hash.update(b"spec-2-effects-1");
+    serde_json::to_writer(&mut hash, &spirelens::effects::catalog()).unwrap();
     for release in RELEASES {
         serde_json::to_writer(&mut hash, &release).unwrap();
         serde_json::to_writer(&mut hash, release.version.data()).unwrap();
@@ -92,10 +97,19 @@ fn condition(r: &Rule) -> Key {
 
 pub fn search_key(scan: &Scan) -> Key {
     let r = scan.request();
-    digest((team(&r.party), condition(&r.filter)))
+    digest((
+        team(&r.party),
+        condition(&r.filter),
+        r.spec.as_ref().map(|s| s.raw()),
+    ))
 }
-pub fn inspect_key(p: &Party, seed: &str) -> Key {
-    digest((team(p), seed))
+pub fn inspect_key(q: &spirelens::search::DetailedInspection, seed: &str) -> Key {
+    digest((
+        team(&q.party),
+        seed,
+        q.details,
+        q.spec.as_ref().map(|s| s.raw()),
+    ))
 }
 
 // Response format, group traversal order and stopping thresholds affect the

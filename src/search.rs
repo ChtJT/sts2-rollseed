@@ -45,23 +45,79 @@ pub fn max_workers() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 16))
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct QueryFields {
+    party: Option<Party>,
+    filter: Option<Rule>,
+    spec: Option<Value>,
+    #[serde(default)]
+    start: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default = "default_budget")]
+    budget: usize,
+    #[serde(default)]
+    workers: usize,
+    #[serde(default)]
+    compact: bool,
+    #[serde(default)]
+    fresh: bool,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(try_from = "QueryFields")]
 pub struct Request {
     pub party: Party,
     pub filter: Rule,
-    #[serde(default)]
+    pub spec: Option<Box<crate::spec::Program>>,
     pub start: String,
-    #[serde(default = "default_limit")]
     pub limit: usize,
-    #[serde(default = "default_budget")]
     pub budget: usize,
-    #[serde(default)]
     pub workers: usize,
-    #[serde(default)]
     pub compact: bool,
-    #[serde(default)]
     pub fresh: bool,
+}
+impl TryFrom<QueryFields> for Request {
+    type Error = String;
+    fn try_from(fields: QueryFields) -> Result<Self, Self::Error> {
+        let QueryFields {
+            party,
+            filter,
+            spec,
+            start,
+            limit,
+            budget,
+            workers,
+            compact,
+            fresh,
+        } = fields;
+        let (party, filter, spec) = match (party, filter, spec) {
+            (Some(p), Some(f), None) => (p, f, None),
+            (None, None, Some(v)) => {
+                let (p, r, program) = crate::spec::Program::compile(v)?;
+                (p, r, Some(Box::new(program)))
+            }
+            _ => return Err("请输入 party 和 filter，或仅使用 spec 指定完整的队伍与条件。".into()),
+        };
+        Ok(Self {
+            party,
+            filter,
+            spec,
+            start,
+            limit,
+            budget,
+            workers,
+            compact,
+            fresh,
+        })
+    }
+}
+impl Request {
+    #[inline]
+    fn matches(&self, r: &Run<'_>) -> bool {
+        self.filter.matches(r) && self.spec.as_ref().is_none_or(|s| s.matches(r))
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -79,6 +135,10 @@ pub struct Progress {
     pub cached: Option<usize>,
     pub milliseconds: u128,
     pub results: Vec<Value>,
+    /// Aggregate order for the current bounded request, never a claim of
+    /// optimality outside its returned matches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ranking: Option<Vec<String>>,
     pub done: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<&'static str>,
@@ -138,6 +198,7 @@ pub struct Scan {
     last: u128,
     slice_size: usize,
     results: Vec<Value>,
+    ranking: Vec<(std::cmp::Reverse<u64>, String)>,
     window: Option<Window>,
 }
 
@@ -171,6 +232,7 @@ impl Scan {
             last: 0,
             slice_size: 128,
             results: Vec::new(),
+            ranking: Vec::new(),
             window: None,
         })
     }
@@ -196,14 +258,32 @@ impl Scan {
     }
 
     fn snapshot(q: &Request, groups: &[Rule], run: &Run<'_>) -> Value {
-        if !q.compact {
-            return run.summary();
+        let selected = q.spec.as_ref().map(|s| {
+            s.best(run.code(), !q.compact)
+                .expect("projection checked before rendering")
+        });
+        let scene;
+        let run = if let (Some(s), Some(m)) = (&q.spec, &selected) {
+            scene = Run::new(run.code(), s.party(m.index));
+            &scene
+        } else {
+            run
+        };
+        let mut result = if q.compact {
+            let seats = groups
+                .iter()
+                .map(|g| g.matching_seats(run).collect())
+                .collect();
+            run.preview(seats)
+        } else if q.spec.is_some() {
+            run.detailed()
+        } else {
+            run.summary()
+        };
+        if let Some(m) = selected {
+            m.annotate(&mut result, q.compact);
         }
-        let seats = groups
-            .iter()
-            .map(|g| g.matching_seats(run).collect())
-            .collect();
-        run.preview(seats)
+        result
     }
 
     /// Only service leaders can receive a pool. Recheck each result with
@@ -229,7 +309,7 @@ impl Scan {
             }
             let code = std::str::from_utf8(code).unwrap();
             let run = Run::new(code, &self.request.party);
-            if self.request.filter.matches(&run) {
+            if self.request.matches(&run) {
                 self.results
                     .push(Self::snapshot(&self.request, &self.groups, &run));
                 self.found += 1;
@@ -242,6 +322,24 @@ impl Scan {
         self.last = self.timer.elapsed().as_millis();
         let done = stop.is_some();
         let final_window = self.window.as_ref().filter(|_| done);
+        let ranked = self.request.spec.as_ref().is_some_and(|p| p.ranked());
+        if ranked {
+            let key = |row: &Value| {
+                (
+                    std::cmp::Reverse(row["score"].as_u64().unwrap_or(0)),
+                    row["seed"].as_str().unwrap().to_owned(),
+                )
+            };
+            self.results.sort_by_cached_key(key);
+            self.ranking.extend(self.results.iter().map(key));
+        }
+        let ranking = (ranked && done).then(|| {
+            self.ranking.sort_unstable();
+            std::mem::take(&mut self.ranking)
+                .into_iter()
+                .map(|(_, seed)| seed)
+                .collect()
+        });
         Progress {
             version: self.request.party.version,
             start: self.start.clone(),
@@ -251,6 +349,7 @@ impl Scan {
             cached: (self.scanned == 0 && self.cached > 0).then_some(self.cached),
             milliseconds: self.last,
             results: std::mem::take(&mut self.results),
+            ranking,
             done,
             stop_reason: self.window.as_ref().and(stop),
             estimated_seeds: self
@@ -330,7 +429,7 @@ impl Scan {
                         .visit(block, from, stride.min(length - from), |pos| {
                             let bytes = self.base.at(offset + pos);
                             let run = Run::new(std::str::from_utf8(&bytes).unwrap(), &q.party);
-                            if q.filter.matches(&run) {
+                            if q.matches(&run) {
                                 hits.push(pos);
                             }
                             hits.len() < remaining
@@ -378,7 +477,7 @@ impl Scan {
                             }
                             let bytes = self.base.at(i);
                             let code = std::str::from_utf8(&bytes).unwrap();
-                            *hit = q.filter.matches(&Run::new(code, &q.party));
+                            *hit = q.matches(&Run::new(code, &q.party));
                         }
                     })
                     .1
@@ -415,7 +514,7 @@ impl Scan {
                     let bytes = self.base.at(i);
                     let code = std::str::from_utf8(&bytes).unwrap();
                     let run = Run::new(code, &q.party);
-                    if q.filter.matches(&run) {
+                    if q.matches(&run) {
                         self.results.push(Self::snapshot(q, &self.groups, &run));
                         self.found += 1;
                     }
@@ -560,7 +659,7 @@ impl Scan {
                 bits &= bits - 1;
                 let bytes = self.base.at(from + offset);
                 let run = Run::new(std::str::from_utf8(&bytes).unwrap(), &q.party);
-                if q.filter.matches(&run) {
+                if q.matches(&run) {
                     self.results.push(Self::snapshot(q, &self.groups, &run));
                     self.found += 1;
                     if self.found == q.limit {
@@ -602,6 +701,79 @@ impl Inspection {
             return Err("未提供指定的开局遗物。清除领取设置后可重新分析。".into());
         }
         Ok(run.summary())
+    }
+}
+
+/// HTTP and CLI envelope. Legacy inspections keep their original response
+/// and cache namespace. An explicit spec can name multiple pick scenarios.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectFields {
+    seed: String,
+    party: Option<Party>,
+    spec: Option<Value>,
+    #[serde(default)]
+    details: bool,
+}
+#[derive(Deserialize)]
+#[serde(try_from = "InspectFields")]
+pub struct DetailedInspection {
+    pub seed: String,
+    pub party: Party,
+    pub spec: Option<Box<crate::spec::Program>>,
+    pub details: bool,
+}
+impl TryFrom<InspectFields> for DetailedInspection {
+    type Error = String;
+    fn try_from(fields: InspectFields) -> Result<Self, Self::Error> {
+        let (party, spec) = match (fields.party, fields.spec) {
+            (Some(p), None) => (p, None),
+            (None, Some(raw)) => {
+                let (p, _, program) = crate::spec::Program::compile(raw)?;
+                (p, Some(Box::new(program)))
+            }
+            _ => return Err("分析时请提供 party 或 spec。".into()),
+        };
+        let details = fields.details || spec.is_some();
+        Ok(Self {
+            seed: fields.seed,
+            party,
+            spec,
+            details,
+        })
+    }
+}
+impl DetailedInspection {
+    pub fn normalized_seed(&self, simulation: bool) -> Result<String, String> {
+        self.party.check_for_simulation(simulation)?;
+        normalize(&self.seed)
+    }
+    pub fn inspect(&self) -> Result<Value, String> {
+        self.inspect_for_simulation(false)
+    }
+    pub fn inspect_for_simulation(&self, simulation: bool) -> Result<Value, String> {
+        let code = self.normalized_seed(simulation)?;
+        let choice = self.spec.as_ref().and_then(|p| p.best(&code, true));
+        let p = match (&self.spec, &choice) {
+            (Some(s), Some(m)) => s.party(m.index),
+            _ => &self.party,
+        };
+        let run = Run::new(&code, p);
+        if !run.can_pick() {
+            return Err("未提供指定的开局遗物。清除领取设置后可重新分析。".into());
+        }
+        let mut result = if self.details {
+            run.detailed()
+        } else {
+            run.summary()
+        };
+        if self.spec.is_some() {
+            result["matched"] = Value::Bool(choice.is_some());
+        }
+        if let Some(m) = choice {
+            m.annotate(&mut result, false);
+        }
+        Ok(result)
     }
 }
 

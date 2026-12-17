@@ -388,7 +388,7 @@ pub(super) fn resolve(ctx: Seat, streams: &mut Streams, root: Id, source: Option
         run.streams.g.shuffle(&mut pool);
         for &id in &pool[..2] {
             run.record(id, "Ancient");
-            run.apply(id, None);
+            run.apply(id, source);
         }
         run.out.curses.push(run.streams.g.pick(&DATA.curse));
     } else {

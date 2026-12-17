@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use spirelens::{
     catalog::{self, Version},
     install,
-    search::{Inspection, Plan, Request as Query, max_workers},
+    search::{DetailedInspection as Inspection, Plan, Request as Query, max_workers},
 };
 use std::{io::Write, process::Command};
 use tokio::sync::{Semaphore, mpsc};
@@ -59,7 +59,8 @@ async fn catalog_json(
         "versions":catalog::RELEASES,"detected":detected,"workers":max_workers(),"data":version.data(),
         "service":app.as_ref().map(|a| &a.limits),"compact_search":true,
         "seed_cache":app.as_ref().is_some_and(|a|a.cache.is_some()),
-        "server_version":env!("CARGO_PKG_VERSION"),
+        "server_version":env!("CARGO_PKG_VERSION"),"spec_schema":2,
+        "effects":(version==Version::Beta115).then(spirelens::effects::catalog),
         "detailed_rewards":version.detailed_rewards(),
         "names":names,"solo":catalog::options(false),"multi":catalog::options(true),"ancients":catalog::ANCIENTS})).into_response()
 }
@@ -77,7 +78,7 @@ async fn inspect(
             Ok(code) => code,
             Err(e) => return bad(e),
         };
-        let key = cache::inspect_key(&query.party, &code);
+        let key = cache::inspect_key(&query, &code);
         let (source, bytes) = if let Some(bytes) = cache.inspect(&key) {
             ("hit", bytes)
         } else {
