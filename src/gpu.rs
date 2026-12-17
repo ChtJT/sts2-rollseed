@@ -48,7 +48,7 @@ impl Program {
         for s in &self.shops {
             fields.next().unwrap().copy_from_slice(&[
                 s.draw as u64,
-                s.len as u64 | (u64::from(s.slots) << 8),
+                s.len as u64 | (u64::from(s.slots) << 8) | (u64::from(s.rounded) << 11),
                 s.mask,
             ]);
         }
@@ -183,11 +183,12 @@ impl Worker {
         // Probe both supported operations with many known pass and fail bits
         // before accepting a sparse real query (which might be all zeros).
         let probe = Program {
-            draws: vec![Draw::new("act_selection", 0, 2, 1).unwrap()],
+            draws: vec![Draw::new("act_selection", 0, 2, 1, false).unwrap()],
             shops: vec![ShopDraw {
                 draw: 9,
                 len: 23,
                 slots: 6,
+                rounded: shops.iter().any(|s| s.rounded),
                 mask: 0x2ab4,
             }],
         };

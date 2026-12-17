@@ -33,9 +33,9 @@ inline bool valid(const Job &j) {
     for (Index i=0; i<j[5]; ++i,p+=3) if (!j[p+2]) return false;
     for (Index i=0; i<j[6]; ++i,p+=3) {
         const Word n = j[p+1] & 255;
-        const Word slots = j[p+1] >> 8;
+        const Word slots = (j[p+1] >> 8) & 7;
         if (j[p] > 37 || (i && j[p] < j[p-3]) || n < 2 || n > 64 ||
-            slots == 0 || slots > 7 || (n<3 && slots>=4) ||
+            slots == 0 || (j[p+1] >> 12) || (n<3 && slots>=4) ||
             !j[p+2] || (n < 64 && j[p+2] >> n)) return false;
     }
     return std::all_of(j.begin()+p, j.end(), [](Word v){return v==0;});

@@ -6,7 +6,44 @@ use spirelens::{
     engine::Run,
 };
 
-fn fingerprint(r: &Run<'_>) -> String {
+/// Separate compatibility model for the seven legacy reference runs
+/// that always consumed eight draws for Defect's Scroll Boxes.
+fn after_boxes(code: &str, p: &Party, seat: usize, offset: usize) -> Vec<String> {
+    use spirelens::rng::{Dice, hash};
+    let mut d = Dice::stream(hash(code).wrapping_add(seat as u64), "rewards");
+    d.skip(offset);
+    let (base, inc) = if p.ascension >= 7 {
+        (0.0149f32, 0.005)
+    } else {
+        (0.03, 0.01)
+    };
+    let (mut potion, mut pity) = (0.4f32, -0.05f32);
+    let mut fields = Vec::new();
+    for _ in 0..3 {
+        let drops = d.fraction() < potion;
+        potion += if drops { -0.1 } else { 0.1 };
+        fields.push((drops as u8).to_string());
+        d.skip(if drops { 3 } else { 1 });
+        let mut choices = p.cards(seat).clone();
+        for _ in 0..3 {
+            let rarity = d.fraction();
+            let tier = if rarity < base + pity {
+                "Rare"
+            } else if rarity < base + pity + 0.37 {
+                "Uncommon"
+            } else {
+                "Common"
+            };
+            pity = if tier == "Rare" { -0.05 } else { pity + inc };
+            let pool = choices.get_mut(tier).unwrap();
+            fields.push(pool.remove(d.index(pool.len())));
+            d.draw();
+        }
+    }
+    fields
+}
+
+fn fingerprint(code: &str, r: &Run<'_>, legacy: bool) -> String {
     let mut hash = Sha256::new();
     let mut add = |s: &str| {
         hash.update(s.as_bytes());
@@ -21,10 +58,25 @@ fn fingerprint(r: &Run<'_>) -> String {
                 add(x)
             }
         }
+        let mut rewards = Vec::new();
         for fight in r.fights(i) {
-            add(if fight.potion { "1" } else { "0" });
-            for x in fight.cards {
-                add(x)
+            rewards.push(if fight.potion { "1" } else { "0" });
+            rewards.extend(fight.cards);
+        }
+        if legacy
+            && r.party.version == Version::Beta115
+            && r.party.pick(i) == "scroll_boxes"
+            && r.party.players[i] == "Defect"
+        {
+            let offset = r.outcome(i, "scroll_boxes").unwrap().delta.r;
+            assert!(matches!(offset, 2 | 5 | 8));
+            assert_eq!(rewards, after_boxes(code, r.party, i, offset));
+            for x in after_boxes(code, r.party, i, 8) {
+                add(&x);
+            }
+        } else {
+            for x in rewards {
+                add(x);
             }
         }
     }
@@ -66,6 +118,7 @@ fn compare_runs(version: Version, lines: &str) {
     let mut counts = [0; 4];
     let mut failures = 0;
     let mut corrected = vec![];
+    let mut boxes = vec![];
     for (i, line) in lines.lines().enumerate() {
         let (input, expected) = line.split_once(' ').unwrap();
         let (code, team) = input.split_at(12);
@@ -90,7 +143,7 @@ fn compare_runs(version: Version, lines: &str) {
         }
         party.check().unwrap();
         let run = Run::new(code, &party);
-        let mut actual = fingerprint(&run);
+        let mut actual = fingerprint(code, &run, false);
         if version.detailed_rewards() && actual != expected {
             // The external tool advances by one draw for Small Capsule but
             // does not apply the granted relic. Retain every original
@@ -109,7 +162,18 @@ fn compare_runs(version: Version, lines: &str) {
             }
             if reference.picks != party.picks {
                 corrected.push(code);
-                actual = fingerprint(&Run::new(code, &reference));
+                actual = fingerprint(code, &Run::new(code, &reference), false);
+            }
+            if actual != expected
+                && version == Version::Beta115
+                && reference.picks.iter().enumerate().any(|(i, pick)| {
+                    pick == "scroll_boxes"
+                        && reference.players[i] == "Defect"
+                        && run.outcome(i, pick).is_some_and(|out| out.delta.r < 8)
+                })
+            {
+                boxes.push(code);
+                actual = fingerprint(code, &Run::new(code, &reference), true);
             }
         }
         if actual != expected {
@@ -121,6 +185,18 @@ fn compare_runs(version: Version, lines: &str) {
         counts[team.len() - 1] += 1;
     }
     if version == Version::Beta115 {
+        assert_eq!(
+            boxes,
+            [
+                "NVB6V49Q81SL",
+                "FRD3BUN14Z77",
+                "S4811HA7LYP9",
+                "Z5Q3T6RWFFBX",
+                "4ZKVP7Q9Y2JR",
+                "UJMZR944QCFC",
+                "K6KLWLMTRCCZ"
+            ]
+        );
         assert_eq!(
             corrected,
             [

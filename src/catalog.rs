@@ -65,6 +65,9 @@ impl Version {
             Self::Beta115 => &BETA_115,
         }
     }
+    pub(crate) fn rounded(self) -> bool {
+        self == Self::Beta115
+    }
     pub fn split_shuffle(self) -> bool {
         matches!(self, Self::Beta113 | Self::Beta115)
     }
@@ -421,12 +424,12 @@ impl Party {
         }
         let available = options(self.multi());
         if (!self.picks.is_empty() && self.picks.len() != self.players.len())
-            || self
-                .picks
-                .iter()
-                .any(|p| p == "neows_bones" || (!p.is_empty() && !available.contains(&p.as_str())))
+            || self.picks.iter().any(|p| {
+                (p == "neows_bones" && self.version != Version::Beta115)
+                    || (!p.is_empty() && !available.contains(&p.as_str()))
+            })
         {
-            return Err("请检查开局领取设置，涅奥骨骰仅支持查询出现。".into());
+            return Err("请检查开局领取设置，涅奥骨骰领取推算仅支持 v0.115.0。".into());
         }
         Ok(())
     }

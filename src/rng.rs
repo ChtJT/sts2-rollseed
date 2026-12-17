@@ -151,7 +151,7 @@ pub(crate) fn roll(b: u64) -> u64 {
 }
 
 #[derive(Clone)]
-pub struct Dice([u64; 4]);
+pub struct Dice([u64; 4], bool);
 
 /// The game's NextDouble discards the low eleven bits *before* scaling.
 #[inline]
@@ -165,17 +165,34 @@ pub(crate) fn rank(word: u64, n: usize) -> usize {
     (unit(word) * n as f64) as usize
 }
 
+#[inline]
+pub(crate) fn rank_for(word: u64, n: usize, rounded: bool) -> usize {
+    if rounded {
+        rank(word, n)
+    } else {
+        ((word as u128 * n as u128) >> 64) as usize
+    }
+}
+
 impl Dice {
+    pub(crate) fn rounded(mut self, rounded: bool) -> Self {
+        self.1 = rounded;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn state(&self) -> [u64; 4] {
         self.0
     }
 
     pub fn new(mut seed: u64) -> Self {
-        Self(std::array::from_fn(|_| {
-            seed = seed.wrapping_add(GAMMA);
-            mix(seed)
-        }))
+        Self(
+            std::array::from_fn(|_| {
+                seed = seed.wrapping_add(GAMMA);
+                mix(seed)
+            }),
+            false,
+        )
     }
 
     pub fn stream(seed: u64, name: &str) -> Self {
@@ -197,7 +214,7 @@ impl Dice {
 
     pub fn index(&mut self, n: usize) -> usize {
         debug_assert!(n > 0);
-        ((self.draw() as u128 * n as u128) >> 64) as usize
+        rank_for(self.draw(), n, self.1)
     }
 
     /// Draw from a pool with at most two earlier items from the same bucket.
@@ -224,7 +241,12 @@ impl Dice {
     }
 
     pub fn fraction(&mut self) -> f32 {
-        (self.draw() >> 40) as f32 / 16_777_216.
+        let word = self.draw();
+        if self.1 {
+            unit(word) as f32
+        } else {
+            (word >> 40) as f32 / 16_777_216.
+        }
     }
 
     pub fn skip(&mut self, n: usize) {

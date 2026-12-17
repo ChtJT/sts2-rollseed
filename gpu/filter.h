@@ -26,7 +26,17 @@ SL_FN Word sl_mix(Word x) {
 }
 SL_FN Word sl_roll(Word x) { return sl_rot(x * 5, 7) * 9; }
 // n is at most 64. Taking the upper bits in two steps avoids 128-bit types.
-SL_FN Index sl_index(Word x, Index n) {
+SL_FN Index sl_index(Word x, Index n, bool rounded) {
+    if (rounded) {
+        // Binary64 multiplication may round to the next integer. The
+        // half-ulp just below that integer, in units of 2^-53, is the
+        // largest power of two <= q. Exact ties round up to an even value.
+        const Word p = (x >> 11) * n;
+        const Index q = Index(p >> 53);
+        const Index half_step = q >= 32 ? 32 : q >= 16 ? 16 : q >= 8 ? 8 :
+                                q >= 4 ? 4 : q >= 2 ? 2 : q;
+        return Index((p + half_step) >> 53);
+    }
     return Index((((x >> 32) * n) + (((x & 0xffffffffUL) * n) >> 32)) >> 32);
 }
 SL_FN Word sl_tail(Word prefix, Word sum) {
@@ -62,19 +72,20 @@ SL_FN bool sl_filter(SL_WORDS job, SL_WORDS table, Index offset) {
             ++next;
         }
         const Index n = Index(job[p + 1] & 255);
-        const Index slots = Index(job[p + 1] >> 8);
+        const Index slots = Index((job[p + 1] >> 8) & 7);
+        const bool rounded = (job[p + 1] & 2048) != 0;
         const Word mask = job[p + 2];
         const Word y = sl_mix(child + step * 2);
-        const Index i = sl_index(sl_roll(y), n);
+        const Index i = sl_index(sl_roll(y), n, rounded);
         if ((slots & 1) && ((mask >> i) & 1)) continue;
         if (slots == 1) return false;
         const Word x = sl_mix(child + step);
         const Word z = y ^ x ^ sl_mix(child + step * 3);
-        const Index j = sl_index(sl_roll(z), n - 1);
+        const Index j = sl_index(sl_roll(z), n - 1, rounded);
         if ((slots & 2) && ((mask >> (j == i ? n - 1 : j)) & 1)) continue;
         if (!(slots & 4)) return false;
         const Word third = x ^ sl_mix(child + step * 4) ^ (y << 17);
-        const Index k = sl_index(sl_roll(third), n - 2);
+        const Index k = sl_index(sl_roll(third), n - 2, rounded);
         const Index before = k == j ? n - 2 : k;
         if (!((mask >> (before == i ? n - 1 : before)) & 1)) return false;
     }

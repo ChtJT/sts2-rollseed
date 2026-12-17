@@ -380,7 +380,10 @@ impl Rule {
                     Card => {
                         let cards = p.cards(i);
                         let wheel_possible = p.version.detailed_rewards()
-                            && matches!(p.pick(i), "large_capsule" | "small_capsule");
+                            && matches!(
+                                p.pick(i),
+                                "large_capsule" | "small_capsule" | "neows_bones"
+                            );
                         let earliest: usize = if p.ascension >= 7 { 3 } else { 2 };
                         let earliest = if wheel_possible {
                             earliest.div_ceil(2)

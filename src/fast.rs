@@ -12,13 +12,28 @@ pub(crate) struct Draw {
     pub size: u64,
 }
 impl Draw {
-    pub fn new(stream: &str, seat: u64, n: usize, k: usize) -> Option<Self> {
+    pub fn new(stream: &str, seat: u64, n: usize, k: usize, rounded: bool) -> Option<Self> {
         if n < 2 || k >= n {
             return None;
         }
-        // floor(x*n / 2^64) = k on [ceil(k*2^64/n), ceil((k+1)*2^64/n)).
-        // The exclusive upper endpoint 2^64 wraps to zero by design.
-        let edge = |i: usize| ((i as u128) << 64).div_ceil(n as u128) as u64;
+        // Compile the binary64 cut once. A real product can round up to
+        // an integer, so ceiling the exact rational is not equivalent. The
+        // exclusive end of the last bucket deliberately wraps to zero.
+        let edge = |i: usize| {
+            if !rounded {
+                return ((i as u128) << 64).div_ceil(n as u128) as u64;
+            }
+            let (mut low, mut high) = (0u64, 1u64 << 53);
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if crate::rng::rank(mid << 11, n) < i {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            low << 11
+        };
         let lo = edge(k);
         Some(Self {
             shift: hash(stream)
@@ -127,29 +142,34 @@ mod tests {
     #[test]
     fn intervals_and_first_outputs_match_reference() {
         let mut rng = Dice::new(732);
-        for n in [2, 9, 10, 19, 32, 64] {
-            for k in 0..n {
-                let d = Draw::new("NEOW", 2, n, k).unwrap();
-                let end = d.lo.wrapping_add(d.size);
-                for x in [
-                    0,
-                    u64::MAX,
-                    d.lo,
-                    d.lo.wrapping_sub(1),
-                    end.wrapping_sub(1),
-                    end,
-                ] {
-                    assert_eq!(
-                        x.wrapping_sub(d.lo) < d.size,
-                        (x as u128 * n as u128) >> 64 == k as u128
-                    );
-                }
-                for _ in 0..1024 {
-                    let seed = rng.draw();
-                    assert_eq!(
-                        d.accepts(seed),
-                        Dice::stream(seed.wrapping_add(2), "NEOW").index(n) == k
-                    );
+        for rounded in [false, true] {
+            for n in [2, 9, 10, 19, 32, 64] {
+                for k in 0..n {
+                    let d = Draw::new("NEOW", 2, n, k, rounded).unwrap();
+                    let end = d.lo.wrapping_add(d.size);
+                    for x in [
+                        0,
+                        u64::MAX,
+                        d.lo,
+                        d.lo.wrapping_sub(1),
+                        end.wrapping_sub(1),
+                        end,
+                    ] {
+                        assert_eq!(
+                            x.wrapping_sub(d.lo) < d.size,
+                            crate::rng::rank_for(x, n, rounded) == k
+                        );
+                    }
+                    for _ in 0..1024 {
+                        let seed = rng.draw();
+                        assert_eq!(
+                            d.accepts(seed),
+                            Dice::stream(seed.wrapping_add(2), "NEOW")
+                                .rounded(rounded)
+                                .index(n)
+                                == k
+                        );
+                    }
                 }
             }
         }
@@ -160,12 +180,15 @@ mod tests {
         let backends = [Backend::default(), Backend::detect()];
         for n in [2, 9, 10] {
             for k in 0..n {
-                let draw = Draw::new("NEOW", 7, n, k);
+                let draw = Draw::new("NEOW", 7, n, k, true);
                 for (from, len) in [(0, 31), (1, 32), (15, 33), (1155, 2991), (10000, 8192)] {
                     let expected: Vec<_> = (from..from + len)
                         .filter_map(|idx| {
                             let seed = block.at(idx).unwrap();
-                            (Dice::stream(seed.wrapping_add(7), "NEOW").index(n) == k)
+                            (Dice::stream(seed.wrapping_add(7), "NEOW")
+                                .rounded(true)
+                                .index(n)
+                                == k)
                                 .then_some((idx, seed))
                         })
                         .collect();

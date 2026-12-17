@@ -231,6 +231,7 @@ impl Model<'_> {
         let taken = match p.pick(i) {
             "small_capsule" => 1.,
             "large_capsule" => 2.,
+            "neows_bones" => 6. / if p.multi() { 27. } else { 28. },
             _ => 0.,
         };
         let effect = |relic| {

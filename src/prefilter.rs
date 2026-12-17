@@ -15,6 +15,7 @@ pub(crate) struct ShopDraw {
     pub len: usize,
     pub mask: u64,
     pub slots: u8,
+    pub rounded: bool,
 }
 impl ShopDraw {
     // A child shuffle starts from this exact parent output. The second
@@ -24,7 +25,7 @@ impl ShopDraw {
         let a = seed.wrapping_add(GAMMA);
         let b = a.wrapping_add(GAMMA);
         let word = mix(b);
-        let i = ((roll(word) as u128 * self.len as u128) >> 64) as usize;
+        let i = crate::rng::rank_for(roll(word), self.len, self.rounded);
         if self.slots & 1 != 0 && self.mask >> i & 1 != 0 {
             return true;
         }
@@ -33,7 +34,7 @@ impl ShopDraw {
         }
         let x = mix(a);
         let second = roll(word ^ x ^ mix(b.wrapping_add(GAMMA)));
-        let j = ((second as u128 * (self.len - 1) as u128) >> 64) as usize;
+        let j = crate::rng::rank_for(second, self.len - 1, self.rounded);
         let original = |k| if k == i { self.len - 1 } else { k };
         if self.slots & 2 != 0 && self.mask >> original(j) & 1 != 0 {
             return true;
@@ -44,7 +45,7 @@ impl ShopDraw {
         // After two transitions the output word is a ^ d ^ (b << 17).
         // Undo each of the preceding virtual swaps in reverse order.
         let third = roll(x ^ mix(b.wrapping_add(2u64.wrapping_mul(GAMMA))) ^ (word << 17));
-        let k = ((third as u128 * (self.len - 2) as u128) >> 64) as usize;
+        let k = crate::rng::rank_for(third, self.len - 2, self.rounded);
         self.mask >> original(if k == j { self.len - 2 } else { k }) & 1 != 0
     }
 }
@@ -161,7 +162,7 @@ impl Gate {
                 [false, true] => 1,
                 _ => return None,
             };
-            return Draw::new("act_selection", 0, 2, index).map(Self::First);
+            return Draw::new("act_selection", 0, 2, index, p.version.rounded()).map(Self::First);
         }
         if r.kind == Ancient && r.value == "Darv" && matches!(r.act, 2 | 3) {
             return Some(Self::Darv {
@@ -225,7 +226,7 @@ impl Gate {
             Opening => {
                 let n = if p.multi() { 9 } else { 10 };
                 if let Some(index) = CURSES.iter().position(|&x| x == r.value) {
-                    return Draw::new("NEOW", seat, n, index).map(Self::First);
+                    return Draw::new("NEOW", seat, n, index, p.version.rounded()).map(Self::First);
                 }
                 let slots = CURSES.map(|curse| {
                     let mut s = Slot {
@@ -295,6 +296,7 @@ impl Gate {
                         }
                     }
                     Some(Self::Tail(ShopDraw {
+                        rounded: p.version.rounded(),
                         draw,
                         len: ids.len(),
                         mask,
@@ -304,6 +306,7 @@ impl Gate {
                     let pos = Position::compile(ids, &r.value)?;
                     if r.kind == Shop && t == 3 && r.to <= 3 && (3..=64).contains(&ids.len()) {
                         return Some(Self::Tail(ShopDraw {
+                            rounded: p.version.rounded(),
                             draw,
                             len: ids.len(),
                             mask: 1u64 << pos.pos,
@@ -328,7 +331,7 @@ impl Gate {
         }
     }
     #[inline]
-    fn ok(&self, h: u64) -> bool {
+    fn ok(&self, h: u64, rounded: bool) -> bool {
         match *self {
             Self::First(d) => d.accepts(h),
             Self::Darv { draw, third } => {
@@ -346,9 +349,11 @@ impl Gate {
                 parent.skip(item.draw);
                 item.allows(parent.draw())
             }
-            Self::Bag { draw, pos, lo, hi } => pos.within(child_shuffle(h, draw), lo, hi),
+            Self::Bag { draw, pos, lo, hi } => {
+                pos.within(child_shuffle(h, draw).rounded(rounded), lo, hi)
+            }
             Self::Offer { seat, n, ref slots } => {
-                let mut rng = Dice::stream(h.wrapping_add(seat), "NEOW");
+                let mut rng = Dice::stream(h.wrapping_add(seat), "NEOW").rounded(rounded);
                 let s = slots[rng.index(n)];
                 if s.pos == 255 {
                     return false;
@@ -363,10 +368,10 @@ impl Gate {
                     len: s.len as usize,
                     pos: s.pos as usize,
                 })
-                .within(Dice::new(rng.draw()), 0, 2)
+                .within(Dice::new(rng.draw()).rounded(rounded), 0, 2)
             }
             Self::Potion { seat, tier, pos } => {
-                let mut r = Dice::stream(h.wrapping_add(seat), "shops");
+                let mut r = Dice::stream(h.wrapping_add(seat), "shops").rounded(rounded);
                 r.skip(5);
                 potion_tier(&mut r) == tier && r.index(pos.len) == pos.pos
             }
@@ -377,7 +382,8 @@ impl Gate {
                 hi,
             } => {
                 let m = Dice::stream(h, "act_selection").index(2);
-                regions[m].is_some_and(|pos| pos.within(child_shuffle(h, draw), lo, hi))
+                regions[m]
+                    .is_some_and(|pos| pos.within(child_shuffle(h, draw).rounded(rounded), lo, hi))
             }
             Self::Chest {
                 tier,
@@ -386,7 +392,7 @@ impl Gate {
                 pos,
                 late,
             } => {
-                let mut rolls = Dice::stream(h, "treasure_room_relics");
+                let mut rolls = Dice::stream(h, "treasure_room_relics").rounded(rounded);
                 let mut lo = 0;
                 let mut take = 0;
                 for a in 1..=act {
@@ -399,7 +405,12 @@ impl Gate {
                         take += usize::from(relic_tier(&mut rolls) == tier)
                     }
                 }
-                take != 0 && pos.within(child_shuffle(h, [1, 0, 2][tier]), lo, lo + take + late)
+                take != 0
+                    && pos.within(
+                        child_shuffle(h, [1, 0, 2][tier]).rounded(rounded),
+                        lo,
+                        lo + take + late,
+                    )
             }
         }
     }
@@ -412,6 +423,7 @@ pub(crate) struct Prefilter {
     first: Vec<Draw>,
     shops: Vec<ShopDraw>,
     backend: Backend,
+    rounded: bool,
 }
 impl Prefilter {
     pub(crate) fn new(rule: &Rule, party: &Party) -> Self {
@@ -435,7 +447,10 @@ impl Prefilter {
             }
             out
         };
-        let mut out = Self::default();
+        let mut out = Self {
+            rounded: party.version.rounded(),
+            ..Self::default()
+        };
         if rule.kind == Any {
             // An OR can be rejected only if every branch can be rejected.
             // E.g. P1 has a specific potion AND two relics, OR P2 has
@@ -455,7 +470,9 @@ impl Prefilter {
         for (i, pick) in party.picks.iter().enumerate() {
             if let Some(k) = CURSES.iter().position(|x| x == pick) {
                 let n = if party.multi() { 9 } else { 10 };
-                gates.extend(Draw::new("NEOW", i as u64, n, k).map(Gate::First));
+                gates.extend(
+                    Draw::new("NEOW", i as u64, n, k, party.version.rounded()).map(Gate::First),
+                );
             }
         }
         gates.sort_by_key(Gate::rank);
@@ -516,7 +533,7 @@ pub(crate) fn shop_checks(shops: &[ShopDraw], h: u64) -> bool {
 impl Prefilter {
     #[inline]
     fn rest(&self, h: u64) -> bool {
-        shop_checks(&self.shops, h) && self.gates.iter().all(|g| g.ok(h))
+        shop_checks(&self.shops, h) && self.gates.iter().all(|g| g.ok(h, self.rounded))
     }
     pub(crate) fn visit(
         &self,
@@ -541,7 +558,7 @@ impl Prefilter {
         } else {
             self.branches
                 .iter()
-                .any(|branch| branch.iter().all(|g| g.ok(h)))
+                .any(|branch| branch.iter().all(|g| g.ok(h, self.rounded)))
         }
     }
 }
@@ -565,6 +582,7 @@ mod tests {
                 for slots in 1..=7 {
                     for id in 0..len {
                         let gate = ShopDraw {
+                            rounded: false,
                             draw: 0,
                             len,
                             mask: 1 << id,
@@ -618,7 +636,7 @@ mod tests {
                         let r: Rule = serde_json::from_value(v).unwrap();
                         assert!(r.matches(&run));
                         let g = Gate::build(&r, &p).unwrap();
-                        assert!(g.ok(h), "{code} {r:?}");
+                        assert!(g.ok(h, p.version.rounded()), "{code} {r:?}");
                         tested += 1;
                     };
                     check(json!({"kind":"map","value":run.map()}));

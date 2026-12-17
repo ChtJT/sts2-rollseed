@@ -78,7 +78,7 @@ fn native_lane_masks() {
     let mut rng = crate::rng::Dice::new(335);
     for n in [2, 9, 10] {
         for k in 0..n {
-            let d = Draw::new("NEOW", 1, n, k).unwrap();
+            let d = Draw::new("NEOW", 1, n, k, true).unwrap();
             for _ in 0..512 {
                 let h = rng.draw();
                 let hi = rng.draw();

@@ -12,7 +12,9 @@ pub type Offer = [Id; 3];
 // a singleton (e.g. Darv) advances the parent by one draw.
 fn shuffle<T>(version: Version, rng: &mut Dice, items: &mut [T]) {
     if version.split_shuffle() {
-        Dice::new(rng.draw()).shuffle(items);
+        Dice::new(rng.draw())
+            .rounded(version.rounded())
+            .shuffle(items);
     } else {
         rng.shuffle(items);
     }
@@ -20,7 +22,7 @@ fn shuffle<T>(version: Version, rng: &mut Dice, items: &mut [T]) {
 
 fn opening(personal: u64, party: &Party) -> Offer {
     let multi = party.multi();
-    let mut rng = Dice::stream(personal, "NEOW");
+    let mut rng = Dice::stream(personal, "NEOW").rounded(party.version.rounded());
     let curse = CURSES[rng.index(if multi { 9 } else { 10 })];
     let mut pool = [""; 16];
     let mut len = 0;
@@ -87,16 +89,18 @@ fn rewards<const N: usize>(
     party: &Party,
     seat: usize,
     granted: &[Id],
+    cost: usize,
 ) -> [Battle; N] {
     let hero = &party.players[seat];
     let pool = party.cards(seat);
     let tiers = TIERS.map(|t| &pool[t]);
     let detailed = party.version.detailed_rewards();
-    let statue = granted.contains(&"WhiteBeastStatue");
-    let wheel = granted.contains(&"PrayerWheel");
-    let aubergine = granted.contains(&"AmethystAubergine");
-    let mut rng = Dice::stream(personal, "rewards");
-    rng.skip(reward_cost(party.pick(seat), hero));
+    let has = |id: &str| granted.iter().any(|g| crate::effects::same_id(g, id));
+    let statue = has("WhiteBeastStatue");
+    let wheel = has("PrayerWheel");
+    let aubergine = has("AmethystAubergine");
+    let mut rng = Dice::stream(personal, "rewards").rounded(party.version.rounded());
+    rng.skip(cost);
     let (base, step) = if party.ascension >= 7 {
         (0.0149_f32, 0.005)
     } else {
@@ -183,7 +187,7 @@ fn tail(items: &'static [String], mut rng: Dice) -> impl Iterator<Item = Id> {
 // Standard, fully unlocked game. Six shared rarity queues precede four
 // personal queues per seat. On main the costs are the sums of (length - 1).
 fn upfront(seed: u64, players: usize, version: Version) -> Dice {
-    let mut rng = Dice::stream(seed, "up_front");
+    let mut rng = Dice::stream(seed, "up_front").rounded(version.rounded());
     rng.skip(if version.split_shuffle() {
         6 + 4 * players
     } else {
@@ -221,8 +225,8 @@ pub(crate) fn relic_tier(rng: &mut Dice) -> usize {
 
 fn chests(seed: u64, party: &Party) -> [Vec<Id>; 3] {
     let data = party.version.data();
-    let mut setup = Dice::stream(seed, "up_front");
-    let mut rolls = Dice::stream(seed, "treasure_room_relics");
+    let mut setup = Dice::stream(seed, "up_front").rounded(party.version.rounded());
+    let mut rolls = Dice::stream(seed, "treasure_room_relics").rounded(party.version.rounded());
     let mut stock = ["Uncommon", "Common", "Rare"]
         .map(|k| shuffled(party.version, &mut setup, &data.shared[k]).into_iter());
     std::array::from_fn(|i| {
@@ -451,12 +455,45 @@ impl<'a> Run<'a> {
     pub fn fights(&self, i: usize) -> &[Battle; 3] {
         self.battles[i].get_or_init(|| self.reward_prefix(i))
     }
+    pub fn seat(&self, i: usize) -> Option<crate::effects::Seat> {
+        crate::effects::Seat::new(self.party, self.seed, i)
+    }
+    pub fn outcome(&self, i: usize, key: &str) -> Option<crate::effects::Outcome> {
+        let ctx = self.seat(i)?;
+        let key = self
+            .offer(i)
+            .iter()
+            .find(|id| crate::effects::same_id(key, id))?;
+        ctx.opening(key)
+    }
     fn reward_prefix<const N: usize>(&self, i: usize) -> [Battle; N] {
-        let actual = match self.party.pick(i) {
+        let pick = self.party.pick(i);
+        let hero = &self.party.players[i];
+        // Bone children share streams and the middle of the party's
+        // reward sequence depends on both Defect Scroll Box rolls.
+        if (pick == "neows_bones" || (pick == "scroll_boxes" && hero == "Defect"))
+            && let Some(out) = self.outcome(i, pick)
+        {
+            let grants: Vec<_> = out.relics().collect();
+            return rewards(
+                self.seed.wrapping_add(i as u64),
+                self.party,
+                i,
+                &grants,
+                out.delta.r,
+            );
+        }
+        let actual = match pick {
             "small_capsule" | "large_capsule" => self.capsule(i),
             _ => &[],
         };
-        rewards(self.seed.wrapping_add(i as u64), self.party, i, actual)
+        rewards(
+            self.seed.wrapping_add(i as u64),
+            self.party,
+            i,
+            actual,
+            reward_cost(pick, hero),
+        )
     }
     /// Only simulate the requested encounters. A later, longer query starts
     /// at the same immutable seed, so earlier predicates cannot consume RNG.
@@ -491,7 +528,8 @@ impl<'a> Run<'a> {
             } else {
                 return Vec::new();
             };
-            let mut rng = Dice::stream(self.seed.wrapping_add(i as u64), "rewards");
+            let mut rng = Dice::stream(self.seed.wrapping_add(i as u64), "rewards")
+                .rounded(self.party.version.rounded());
             let mut taken = [0; 3];
             let bags = self.bags(i);
             (0..count)
@@ -523,7 +561,9 @@ impl<'a> Run<'a> {
             let deck = &version.data().roster[&self.party.players[i]];
             let items = &deck.bags["Shop"];
             if to <= 3 && items.len() <= MAX_BAG {
-                return tail(items, Dice::new(rng.draw())).take(3).collect();
+                return tail(items, Dice::new(rng.draw()).rounded(version.rounded()))
+                    .take(3)
+                    .collect();
             }
             let mut order = shuffled(version, &mut rng, items);
             order.reverse();
@@ -561,12 +601,15 @@ impl<'a> Run<'a> {
         let mut initial = upfront(self.seed, seat, self.party.version);
         let uncommon = initial.draw();
         let seeds = [initial.draw(), uncommon, initial.draw()];
-        let mut special = Dice::new(initial.draw());
+        let mut special = Dice::new(initial.draw()).rounded(self.party.version.rounded());
         let draw = |tier: usize, n: usize| {
-            tail(&deck[TIERS[tier]], Dice::new(seeds[tier]))
-                .filter(|id| eligible(id))
-                .nth(n)
-                .expect("eligible merchant relic")
+            tail(
+                &deck[TIERS[tier]],
+                Dice::new(seeds[tier]).rounded(self.party.version.rounded()),
+            )
+            .filter(|id| eligible(id))
+            .nth(n)
+            .expect("eligible merchant relic")
         };
         let shop = &deck["Shop"];
         [

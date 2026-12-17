@@ -148,16 +148,21 @@ impl Shelves {
             return &[];
         };
         match section {
-            Section::Relics => self
-                .relics
-                .get_or_init(|| relics(&mut Dice::stream(personal, "shops"), run, seat, stock)),
+            Section::Relics => self.relics.get_or_init(|| {
+                relics(
+                    &mut Dice::stream(personal, "shops").rounded(run.party.version.rounded()),
+                    run,
+                    seat,
+                    stock,
+                )
+            }),
             Section::Potions => self.potions.get_or_init(|| {
-                let mut rng = Dice::stream(personal, "shops");
+                let mut rng = Dice::stream(personal, "shops").rounded(run.party.version.rounded());
                 rng.skip(5);
                 potions(&mut rng, &data.roster[&run.party.players[seat]].potions)
             }),
             Section::Cards => self.cards.get_or_init(|| {
-                let mut rng = Dice::stream(personal, "shops");
+                let mut rng = Dice::stream(personal, "shops").rounded(run.party.version.rounded());
                 rng.skip(5 + 6);
                 cards(
                     &mut rng,
