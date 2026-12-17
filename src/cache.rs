@@ -108,6 +108,7 @@ pub fn inspect_key(q: &spirelens::search::DetailedInspection, seed: &str) -> Key
         team(&q.party),
         seed,
         q.details,
+        &q.route,
         q.spec.as_ref().map(|s| s.raw()),
     ))
 }

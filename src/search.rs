@@ -751,6 +751,7 @@ struct InspectFields {
     spec: Option<Value>,
     #[serde(default)]
     details: bool,
+    route: Option<crate::map::RouteRequest>,
 }
 #[derive(Deserialize)]
 #[serde(try_from = "InspectFields")]
@@ -759,6 +760,7 @@ pub struct DetailedInspection {
     pub party: Party,
     pub spec: Option<Box<crate::spec::Program>>,
     pub details: bool,
+    pub route: Option<crate::map::RouteRequest>,
 }
 impl TryFrom<InspectFields> for DetailedInspection {
     type Error = String;
@@ -777,6 +779,7 @@ impl TryFrom<InspectFields> for DetailedInspection {
             party,
             spec,
             details,
+            route: fields.route,
         })
     }
 }
@@ -804,6 +807,9 @@ impl DetailedInspection {
         } else {
             run.summary()
         };
+        if let Some(route) = &self.route {
+            result["route"] = route.inspect(&code, p)?;
+        }
         if self.spec.is_some() {
             result["matched"] = Value::Bool(choice.is_some());
         }

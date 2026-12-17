@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "spirelens"
-version = "1.4.0-dev.1"
+version = "1.4.0-dev.2"
 dependencies = [
  "axum",
  "cpu-time",
