@@ -99,9 +99,8 @@ module.exports=async function checkEditor(browser,origin) {
     await click('#go');
     await el('#progress[data-status=done]').waitFor();
     const q=posts[0];
-    assert.deepEqual(q.filter,serialize(hand));
-    assert.deepEqual(q.party,party);
-    assert(!('spec' in q));
+    assert.deepEqual(q.spec,published(editor));
+    assert(!('filter' in q) && !('party' in q));
     assert.equal(posts.length,1);
     const cursor=await record();
     assert(tasks.valid(cursor));
@@ -111,14 +110,15 @@ module.exports=async function checkEditor(browser,origin) {
       const res=await fetch('/api/search',{method:'POST',body:JSON.stringify(query),
         headers:{'Content-Type':'application/json','X-SpireLens':'1'}});
       return (await res.text()).trim().split('\n').map(x=>JSON.parse(x));
-    },{...q,filter:serialize(hand)});
+    },{...q,spec:undefined,party,filter:serialize(hand)});
     assert.equal(raw.at(-1).next,cursor.cursor.next);
-    assert.deepEqual(raw.flatMap(x=>x.results.map(r=>r.seed)),cursor.results.map(x=>x.seed));
+    assert.deepEqual(raw.flatMap(x=>x.results.map(r=>r.seed)).sort(),cursor.results.map(x=>x.seed).sort());
     const order=await el('.result .scoreline').evaluateAll(xs=>xs.map(x=>Number(x.dataset.score)));
     assert.equal(order.length,8);assert(order.includes(0) && order.includes(4));
     assert.deepEqual(order,[...order].sort((a,b)=>b-a));
     const anchor=el('#results .result').filter({hasText:seed});
-    assert.match(await anchor.innerText(),/1 项未知/);
+    assert.match(await anchor.innerText(),/加分 \+6/);
+    assert.doesNotMatch(await anchor.innerText(),/项未知/);
     assert.equal(posts.length,2);
     await anchor.locator('.go-route').click();
     await el('#body .scoreline').waitFor();
@@ -160,7 +160,9 @@ module.exports=async function checkEditor(browser,origin) {
     const old=await record();
     assert.deepEqual(old.query.filter,serialize(hand));
     assert.equal(posts.length,3);
-    const forged=structuredClone(old.spec);forged.root.children.at(-1).mode='must';
+    const forged=structuredClone((await draft()).spec);
+    assert.equal(forged.root.children.at(-1).evidence,'stateful');
+    forged.root.children.at(-1).mode='must';
     await load('SL2.'+Buffer.from(JSON.stringify(forged)).toString('base64url'),/只可|只能/);
     assert.equal((await record()).queryKey,old.queryKey);
     const justBonus=published(all({...open('golden_pearl',3),mode:'bonus',weight:3}));

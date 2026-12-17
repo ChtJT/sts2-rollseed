@@ -144,6 +144,9 @@ pub struct Progress {
     pub stop_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_seeds: Option<u64>,
+    /// Top three card paths by estimated workload reduction, first frame only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bottlenecks: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier_hint: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,6 +202,8 @@ pub struct Scan {
     slice_size: usize,
     results: Vec<Value>,
     ranking: Vec<(std::cmp::Reverse<u64>, String)>,
+    forecast: Option<u64>,
+    bottlenecks: Vec<Value>,
     window: Option<Window>,
 }
 
@@ -219,6 +224,18 @@ impl Scan {
         }
         q.filter.prioritize(q.party.version);
         let base = Counter::parse(&q.start)?;
+        let (forecast, bottlenecks) = q.spec.as_ref().map_or_else(
+            || (None, vec![]),
+            |s| {
+                let (value, hints) = s.forecast();
+                (Some(value), hints)
+            },
+        );
+        let slice_size = if q.spec.as_ref().is_some_and(|p| p.needs_evaluation()) {
+            16
+        } else {
+            128
+        };
         Ok(Self {
             prefilter: Prefilter::new(&q.filter, &q.party),
             request: q,
@@ -230,9 +247,11 @@ impl Scan {
             found: 0,
             cached: 0,
             last: 0,
-            slice_size: 128,
+            slice_size,
             results: Vec::new(),
             ranking: Vec::new(),
+            forecast,
+            bottlenecks,
             window: None,
         })
     }
@@ -242,7 +261,9 @@ impl Scan {
             cpu: Duration::from_millis(cpu_ms as u64),
             wall: Duration::from_millis(wall_ms as u64),
             used: Duration::ZERO,
-            estimated: crate::estimate::expected_seeds(&self.request.party, &self.request.filter),
+            estimated: self.forecast.unwrap_or_else(|| {
+                crate::estimate::expected_seeds(&self.request.party, &self.request.filter)
+            }),
         });
         self
     }
@@ -356,7 +377,12 @@ impl Scan {
                 .window
                 .as_ref()
                 .filter(|_| done || self.scanned == 0)
-                .map(|w| w.estimated),
+                .map(|w| w.estimated)
+                .or_else(|| {
+                    self.forecast
+                        .filter(|_| done || !self.bottlenecks.is_empty())
+                }),
+            bottlenecks: std::mem::take(&mut self.bottlenecks),
             cpu_ms: final_window.map(|w| w.used.as_millis()),
             tier_hint: final_window.map(|w| {
                 if self.found == self.cached
@@ -390,7 +416,8 @@ impl Scan {
         }
         let q = &self.request;
         let sparse = self.prefilter.sparse();
-        let chunk = if !sparse && parallel && self.scanned != 0 {
+        let variable = q.spec.as_ref().is_some_and(|s| s.needs_evaluation());
+        let chunk = if !sparse && parallel && self.scanned != 0 && !variable {
             2048
         } else {
             self.slice_size
@@ -462,16 +489,22 @@ impl Scan {
             let target =
                 (self.scanned - offset) as u128 * 1500 / started.elapsed().as_micros().max(1);
             let cap = if parallel { 131072 } else { 65536 };
-            self.slice_size = target.clamp(128, cap) as usize;
+            self.slice_size = target.clamp(if variable { 1 } else { 128 }, cap) as usize;
         } else if parallel {
+            let started = Instant::now();
+            let step = if variable {
+                (end - offset).div_ceil(8).clamp(1, 128)
+            } else {
+                128
+            };
             let mut hits = vec![false; end - self.scanned];
             used += hits
-                .par_chunks_mut(128)
+                .par_chunks_mut(step)
                 .enumerate()
                 .map(|(idx, chunk)| {
                     timed(metered, || {
                         for (j, hit) in chunk.iter_mut().enumerate() {
-                            let i = offset + idx * 128 + j;
+                            let i = offset + idx * step + j;
                             if !permits(i) {
                                 continue;
                             }
@@ -501,6 +534,10 @@ impl Scan {
                 }
             })
             .1;
+            if variable {
+                let target = (end - offset) as u128 * 1500 / started.elapsed().as_micros().max(1);
+                self.slice_size = target.clamp(1, 2048) as usize;
+            }
         } else {
             let started = Instant::now();
             let from = self.scanned;
@@ -526,7 +563,7 @@ impl Scan {
             // An opening check is much cheaper than eight complete shops.
             let micros = started.elapsed().as_micros().max(1);
             let target = (self.scanned - from) as u128 * 1500 / micros;
-            self.slice_size = target.clamp(128, 8192) as usize;
+            self.slice_size = target.clamp(if variable { 1 } else { 128 }, 8192) as usize;
         }
         let mut stop = None;
         if let Some(w) = &mut self.window {

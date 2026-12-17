@@ -230,27 +230,135 @@ pub fn branch(name: &str, action: &str) -> Option<&'static Branch> {
         .find(|b| b.event == name && b.branch == action)
 }
 
+/// The event stream is independent of the reward, transformation, and
+/// non-combat generation streams. Only Morphic Grove shares its draw across
+/// seats. A shared draw can still produce different cards for each player.
+#[derive(Debug, Default, Serialize)]
+pub struct Draw {
+    pub items: Vec<Id>,
+    pub transforms: Vec<[Id; 2]>,
+    pub shared: bool,
+    pub opened: usize,
+    pub steps: usize,
+    #[cfg(test)]
+    pub state: String,
+}
+
+static SOURCES: std::sync::LazyLock<super::Map<'static, Id>> = std::sync::LazyLock::new(|| {
+    use super::DATA;
+    let mut lookup = super::Map::new();
+    for (&k, pool) in &DATA.cards {
+        for c in pool
+            .iter()
+            .filter(|c| matches!(c.1, "Common" | "Uncommon" | "Rare"))
+        {
+            lookup.insert(c.0, k);
+        }
+    }
+    for (&k, deck) in &DATA.deck {
+        for &id in deck {
+            lookup.insert(id, k);
+        }
+    }
+    for &id in &DATA.extra_sources {
+        lookup.insert(id, "COLORLESS");
+    }
+    for &id in &DATA.transform_curses {
+        lookup.insert(id, "CURSE");
+    }
+    for id in &DATA.unselectable {
+        lookup.remove(id);
+    }
+    lookup
+});
+
 impl Seat {
     pub fn event_outcome(self, b: &'static Branch) -> Option<Vec<Id>> {
-        self.at_choice(b, 0)
+        self.event_draw(b, &[], None, 0).map(|out| out.items)
     }
-    pub(super) fn at_choice(self, b: &Branch, extra: usize) -> Option<Vec<Id>> {
-        let (key, display) = match (b.stream, b.event) {
-            ("fixed", _) => return Some(b.items.to_vec()),
+    pub fn event_draw(
+        mut self,
+        b: &Branch,
+        sources: &[Id],
+        colorless: Option<u8>,
+        extra: usize,
+    ) -> Option<Draw> {
+        use super::DATA;
+        if extra > super::MAX_OFFSET || colorless.is_some_and(|x| x > 5) {
+            return None;
+        }
+        if let Some(level) = colorless {
+            self.colorless = level;
+        }
+        let (key, opened) = match (b.stream, b.event) {
+            ("fixed", _) if sources.is_empty() => {
+                return Some(Draw {
+                    items: b.items.to_vec(),
+                    ..Draw::default()
+                });
+            }
             ("E", "MorphicGrove") => ("MORPHIC_GROVE", 0),
             ("E", "AromaOfChaos") => ("AROMA_OF_CHAOS", 0),
             ("E", "TrashHeap") => ("TRASH_HEAP", 0),
             ("E", "WhisperingHollow") => ("WHISPERING_HOLLOW", 1),
             _ => return None,
         };
-        let mut rng = Stream::new(self.personal(), key, display + extra);
+        let shared = key == "MORPHIC_GROVE";
+        let mut rng = Stream::new(
+            if shared { self.base } else { self.personal() },
+            key,
+            opened + extra,
+        );
+        let mut out = Draw {
+            shared,
+            opened,
+            ..Draw::default()
+        };
         if !b.items.is_empty() {
-            return Some(vec![rng.pick(b.items)]);
+            if !sources.is_empty() {
+                return None;
+            }
+            out.items.push(rng.pick(b.items));
+        } else {
+            if !sources.is_empty() && sources.len() != b.count {
+                return None;
+            }
+            for index in 0..b.count {
+                let raw = sources.get(index).copied().unwrap_or("STRIKE_*");
+                let src = match raw {
+                    "STRIKE_*" | "DEFEND_*" => DATA.deck[self.hero]
+                        .iter()
+                        .copied()
+                        .find(|c| c.starts_with(raw.trim_end_matches('*')))?,
+                    other => other,
+                };
+                let pool = match *SOURCES.get(src)? {
+                    "CURSE" => DATA
+                        .transform_curses
+                        .iter()
+                        .copied()
+                        .filter(|&x| x != src)
+                        .collect::<Vec<_>>(),
+                    class => self
+                        .cards(class)
+                        .map(|c| c.0)
+                        .filter(|&id| id != src)
+                        .collect(),
+                };
+                if pool.is_empty() {
+                    return None;
+                }
+                let dst = rng.pick(&pool);
+                out.transforms.push([src, dst]);
+                out.items.push(dst);
+            }
         }
-        // The measured transformation sources are ordinary starter strikes
-        // or defends. Neither belongs to the mixed reward pool.
-        let pool: Vec<_> = self.cards(self.hero).map(|c| c.0).collect();
-        Some((0..b.count).map(|_| rng.pick(&pool)).collect())
+        out.steps = rng.used;
+        #[cfg(test)]
+        {
+            out.state = rng.dice.state().map(|v| format!("{v:016x}")).join("");
+        }
+        Some(out)
     }
 }
 
@@ -300,7 +408,7 @@ mod tests {
             let party=serde_json::from_value(serde_json::json!({"version":"0.115.0","players":vec!["Ironclad";row["n"].as_u64().unwrap() as usize]})).unwrap();
             let ctx = Seat::new(&party, hash(row["seed"].as_str().unwrap()), slot).unwrap();
             let offset = usize::from(row["label"].as_str().unwrap().eq_ignore_ascii_case("event"));
-            let Some(got) = ctx.at_choice(b, offset) else {
+            let Some(got) = ctx.event_draw(b, &[], None, offset).map(|out| out.items) else {
                 assert_eq!(b.stream, "stateful");
                 continue;
             };

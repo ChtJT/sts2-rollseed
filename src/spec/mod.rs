@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 mod compile;
 mod drill;
 mod expr;
+mod forecast;
 use expr::{Expr, Form, Truth};
 
 type Result<T> = std::result::Result<T, String>;
@@ -141,6 +142,9 @@ impl Program {
     pub fn raw(&self) -> &Value {
         &self.raw
     }
+    pub(crate) fn needs_evaluation(&self) -> bool {
+        !self.exact
+    }
     pub fn ranked(&self) -> bool {
         !self.bonus.is_empty()
     }
@@ -208,6 +212,7 @@ impl Program {
                         .collect::<Vec<_>>()
                 };
                 json!({"score":score,"bonusHits":paths(&hits),"unknown":paths(&unknown),
+                    "classic":details.classic,"alternatives":details.alternatives,
                     "certain":details.certain,"gated":details.gated,"seats":details.seats,"witnesses":details.witnesses})
             } else {
                 json!({"hits":hits,"unknown":unknown})

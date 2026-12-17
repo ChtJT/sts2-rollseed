@@ -364,3 +364,114 @@ fn ancient_rows_and_separate_claim() {
     }
     assert!(ctx.cape(MAX_OFFSET + 1).is_none());
 }
+
+#[test]
+fn shared_and_personal_event_scopes() {
+    let group = events::branch("MorphicGrove", "GROUP").unwrap();
+    let hug = events::branch("WhisperingHollow", "HUG").unwrap();
+    for slot in 0..2 {
+        let party: Party = serde_json::from_value(
+            json!({"players":["Ironclad","Ironclad","Ironclad","Ironclad"],"version":"0.115.0"}),
+        )
+        .unwrap();
+        let ctx = Seat::new(&party, hash("CPAR0"), slot).unwrap();
+        assert_eq!(
+            ctx.event_outcome(group).unwrap(),
+            ["CRIMSON_MANTLE", "JUGGERNAUT"]
+        );
+        assert_eq!(
+            ctx.event_outcome(hug).unwrap(),
+            [["ONE_TWO_PUNCH", "AGGRESSION"][slot]]
+        );
+        assert_eq!(
+            ctx.event_draw(group, &["CRIMSON_MANTLE", "STRIKE_*"], None, 0)
+                .unwrap()
+                .items,
+            ["CONFLAGRATION", "JUGGERNAUT"]
+        );
+        assert!(ctx.event_draw(hug, &["ASCENDERS_BANE"], None, 0).is_none());
+    }
+}
+
+#[test]
+fn optional_independent_events() {
+    let Ok(folder) = std::env::var("PHASE_C_FIXTURES") else {
+        return;
+    };
+    let dir = Path::new(&folder);
+    let mut count = 0;
+    let mut observed = std::collections::BTreeSet::new();
+    for file in [
+        "vectors/WHISPERING_HOLLOW_HUG",
+        "vectors/MORPHIC_GROVE_GROUP",
+        "vectors/AROMA_OF_CHAOS_LET_GO",
+        "vectors/TRASH_HEAP_DIVE_IN",
+        "vectors/TRASH_HEAP_GRAB",
+        "checks/controls",
+    ] {
+        let ct = rows(&dir.join(format!("{file}.jsonl")), |row| {
+            let q = &row["input"];
+            let gold = &row["expected"];
+            let b = events::BRANCHES
+                .iter()
+                .find(|b| same_id(b.event, q["key"].as_str().unwrap()) && b.branch == q["option"])
+                .unwrap();
+            let ctx = Seat {
+                base: hash(&normalize(q["seed"].as_str().unwrap()).unwrap()),
+                hero: DATA.heroes.into_iter().find(|&h| h == q["hero"]).unwrap(),
+                asc: num(&q["asc"]) as u8,
+                multi: num(&q["players"]) > 1,
+                slot: num(&q["slot"]),
+                heroes: 6,
+                levels: [num(&q["unlock"]) as u8; 6],
+                colorless: num(&q["colorless"]) as u8,
+                relics: 5,
+                potions: 2,
+            };
+            let sources: Vec<_> = q["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| {
+                    lookup("eventSources", id.as_str().unwrap())
+                        .unwrap_or_else(|| panic!("unknown {id}"))
+                })
+                .collect();
+            let got = ctx.event_draw(b, &sources, None, num(&q["extra"])).unwrap();
+            assert_eq!(json!(got.transforms), gold["transforms"], "{q}");
+            if sources.is_empty() {
+                let field = if b.slot == "relics" {
+                    "obtained"
+                } else {
+                    "added"
+                };
+                assert_eq!(json!(got.items), gold[field], "{q}");
+                observed.extend(got.items);
+            }
+            assert_eq!(gold["shared"], got.shared);
+            assert_eq!(gold["opened"], got.opened);
+            assert_eq!(gold["delta"], json!({"Event":got.steps}));
+            assert_eq!(gold["state"], got.state, "{q}");
+            assert_eq!(gold["opening"], json!({}));
+            assert_eq!(gold["bags"], true);
+        });
+        assert_eq!(ct, if file.starts_with("checks") { 102 } else { 192 });
+        count += ct;
+    }
+    assert_eq!(count, 1062);
+    assert_eq!(observed.len(), 15);
+    assert_eq!(
+        rows(&dir.join("checks/trash_edges.jsonl"), |row| {
+            let q = &row["input"];
+            let b = events::branch("TrashHeap", q["option"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                row["expected"]["item"],
+                b.items[rank(word(&q["word"]), b.items.len())]
+            );
+        }),
+        43
+    );
+    eprintln!(
+        "E draws checked: 960 independent vectors, 102 controls, 43 boundary cases, all 15 Trash Heap items observed"
+    );
+}

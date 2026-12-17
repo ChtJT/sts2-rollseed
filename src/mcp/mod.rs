@@ -33,6 +33,13 @@ static NAMES: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../data/zh.json")).expect("invalid translation table")
 });
 
+static ALIASES: LazyLock<BTreeMap<String, &'static str>> = LazyLock::new(|| {
+    NAMES
+        .iter()
+        .map(|(k, v)| (k.replace('_', "").to_ascii_uppercase(), v.as_str()))
+        .collect()
+});
+
 fn name(id: &str) -> &str {
     match id {
         "yes" => "掉落药水",
@@ -42,7 +49,13 @@ fn name(id: &str) -> &str {
             NAMES
                 .get(base)
                 .or_else(|| NAMES.get(id))
-                .map_or(base, String::as_str)
+                .map(String::as_str)
+                .or_else(|| {
+                    ALIASES
+                        .get(&base.replace('_', "").to_ascii_uppercase())
+                        .copied()
+                })
+                .unwrap_or(base)
         }
     }
 }
@@ -114,7 +127,7 @@ impl Active {
                 let mut hits = Vec::new();
                 let mut last = 0;
                 let total = scan.request().budget;
-                scan.initial();
+                let mut hints = scan.initial().bottlenecks;
                 while !shared.cancelled.load(Ordering::Acquire) {
                     let Some(mut update) = scan.advance(false) else {
                         continue;
@@ -124,6 +137,15 @@ impl Active {
                         break;
                     }
                     if update.done {
+                        if update.ranking.is_some() {
+                            hits.sort_by(|a, b| {
+                                b["score"]
+                                    .as_u64()
+                                    .cmp(&a["score"].as_u64())
+                                    .then_with(|| a["seed"].as_str().cmp(&b["seed"].as_str()))
+                            });
+                        }
+                        update.bottlenecks = std::mem::take(&mut hints);
                         update.results = hits;
                         let payload = serde_json::to_value(&update)?;
                         // Allow a client that immediately sends the continuation

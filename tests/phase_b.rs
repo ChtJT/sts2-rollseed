@@ -262,3 +262,146 @@ fn reject_untrusted_fields_and_cross_version_outcomes() {
     q["schema"] = json!(3);
     assert!(Program::compile(q).is_err());
 }
+
+#[test]
+fn forecast_leaves_scores_and_traversal_alone() {
+    let q = spec(json!({"op":"all","children":[
+        {"card":"neow","slots":{"option":{"all":["neows_bones"]}},
+          "children":[{"card":"neowBones","slots":{"attachedCurse":{"all":["SHAME"]}}}]},
+        {"card":"map","slots":{"value":{"all":["Underdocks"]}},"mode":"bonus"}
+    ]}));
+    let request = || {
+        serde_json::from_value(
+            json!({"spec":q,"start":"R93J1P8CQA34","limit":1,"budget":1,"compact":true}),
+        )
+        .unwrap()
+    };
+    let mut s = Scan::new(request(), false)
+        .unwrap()
+        .with_time_limits(5000, 20000);
+    let first = s.initial();
+    assert!(first.estimated_seeds.unwrap() > 10);
+    assert_eq!(first.bottlenecks, vec![json!({"path":"1.1","without":1})]);
+    let got = s.advance(false).unwrap();
+    assert!(got.bottlenecks.is_empty());
+    let mut unmetered = Scan::new(request(), false).unwrap();
+    let baseline = unmetered.advance(true).unwrap();
+    assert_eq!(got.results, baseline.results);
+    assert_eq!(got.next, baseline.next);
+}
+
+#[test]
+fn projection_preserves_mixed_paths_and_scenario_scope() {
+    let opening = json!({"card":"neow","slots":{"option":{"all":["neows_bones"]}},
+        "children":[{"card":"neowBones","slots":{"attachedCurse":{"none":["SHAME"]}}}]});
+    let exact = json!({"card":"neow","slots":{"option":{"all":["lost_coffer"]}}});
+    let not = |x: Value| json!({"op":"not","children":[x]});
+    let order = json!({"card":"eventOrder","a":"UnrestSite","b":"WoodCarvings","rel":"before"});
+    let cases = [
+        not(opening.clone()),
+        json!({"op":"any","children":[exact,opening]}),
+        json!({"op":"all","children":[not(order.clone()),exact]}),
+        json!({"op":"any","children":[order,exact]}),
+        json!({"op":"seats","seats":{"mode":"atLeast","k":2},"children":[not(opening.clone()),not(exact.clone())]}),
+        json!({"card":"neow","who":{"mode":"cover","distinct":true},"slots":{"value":{"all":["neows_bones","lost_coffer"]}}}),
+        json!({"card":"neow","who":{"mode":"seat","list":[1,3]},"slots":{"value":{"none":["lost_coffer"]}}}),
+        json!({"op":"not","children":[{"card":"ancient","act":3,"slots":{"identity":{"all":["Vakuu"]},"offer":{"all":["DISTINGUISHED_CAPE"]}}}]}),
+    ];
+    for node in cases {
+        for multiple in [false, true] {
+            let mut q = spec(node.clone());
+            q["party"] = team(3);
+            if multiple {
+                q["scenarios"] =
+                    json!([{"picks":["lost_coffer","",""]},{"picks":["","neows_bones",""]}]);
+            }
+            let exact = Program::compile(q.clone()).unwrap().2;
+            // The fixed base-34 interval is shorter than two digits; compute
+            // a direct independent reference instead of comparing two scans.
+            let seq = spirelens::rng::ALPHABET;
+            let keys = (0..128)
+                .map(|j| format!("P100000000{}{}", seq[j / 34] as char, seq[j % 34] as char));
+            let direct = keys
+                .filter(|seed| exact.best(seed, false).is_some())
+                .collect::<Vec<_>>();
+            for parallel in [false, true] {
+                let (rows, next, _) = scan(&q, "P10000000000", 200, 128, parallel);
+                assert_eq!(
+                    next,
+                    format!(
+                        "P100000000{}{}",
+                        seq[128 / 34] as char,
+                        seq[128 % 34] as char
+                    )
+                );
+                assert_eq!(
+                    rows.into_iter()
+                        .map(|r| r["seed"].as_str().unwrap().to_string())
+                        .collect::<Vec<_>>(),
+                    direct,
+                    "{q}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn choice_specific_sources_and_invalid_aliases() {
+    let mk = |src: &str| {
+        spec(
+            json!({"card":"eventOutcome","event":"MorphicGrove","branch":"GROUP",
+        "sources":[src,"DEFEND_*"],"slots":{"value":{"none":["SHAME"]}}}),
+        )
+    };
+    assert!(Program::compile(mk("ASCENDERS_BANE")).is_err());
+    assert!(Program::compile(mk("UNRECOGNIZED")).is_err());
+    let mut dup = mk("BASH");
+    dup["root"]["slots"]["value"] = json!({"all":["Clumsy","CLUMSY"]});
+    assert!(Program::compile(dup).is_err());
+    let q = mk("CLUMSY");
+    let mut matched = false;
+    for i in 0..24 {
+        let result = inspect(&q, &format!("EX{i}"));
+        if result["matched"] != true {
+            continue;
+        }
+        let first = &result["explain"]["witnesses"][0]["result"];
+        assert_eq!(first["transforms"][0][0], "CLUMSY");
+        assert_ne!(first["transforms"][0][1], "CLUMSY");
+        assert_eq!(first["transforms"][1][0], "DEFEND_IRONCLAD");
+        assert_eq!(first["shared"], true);
+        matched = true;
+        break;
+    }
+    assert!(matched);
+}
+
+#[test]
+fn distinct_cover_explains_a_feasible_non_greedy_assignment() {
+    let party: Party = serde_json::from_value(team(2)).unwrap();
+    for i in 0..512 {
+        let seed = format!("SEAT{i}");
+        let r = Run::new(&seed, &party);
+        let p1 = r.offer(0);
+        let p2 = r.offer(1);
+        let (Some(shared), Some(only)) = (
+            p1.iter().find(|x| p2.contains(x)),
+            p1.iter().find(|x| !p2.contains(x)),
+        ) else {
+            continue;
+        };
+        let mut q = spec(json!({"card":"neow","who":{"mode":"cover","distinct":true},
+            "slots":{"value":{"all":[shared,only]}}}));
+        q["party"] = team(2);
+        let run = inspect(&q, &seed);
+        let witness = run["explain"]["classic"].as_array().unwrap();
+        assert_eq!(witness.len(), 2);
+        assert_eq!(witness[0]["rule"]["value"], *shared);
+        assert_eq!(witness[0]["seat"], 2);
+        assert_eq!(witness[1]["rule"]["value"], *only);
+        assert_eq!(witness[1]["seat"], 1);
+        return;
+    }
+    panic!("did not find a pair of overlapping offers");
+}

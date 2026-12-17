@@ -30,7 +30,9 @@
 | `sts2_search` | `party`、`filter`，可选 `start`、`limit`、`budget` | 按条件查种，返回紧凑结果。默认最多扫描 10 万颗，找到 5 颗即停 |
 | `sts2_route_guide` | `party`、`seed`，可选原始 `filter` | 生成含条件的中文 `text` 和结构化 `steps`。提供原条件时 `matches` 表示是否满足整个条件树，省略时为 null |
 
-查目录时省略队伍，默认采用 v0.115.0 单人铁甲战士。传入队伍时必须明确 `version` 和按顺序排列的 `players`。其他三个工具都必须传队伍。`picks` 表示各席实际领取的开局选项，空串按未指定计算。完整用法见[条件与席位](query.md)。
+查目录时省略队伍，默认采用 v0.115.0 单人铁甲战士。传入队伍时必须明确 `version` 和按顺序排列的 `players`。其他三个工具可以直接传队伍，也可以传内含队伍的 `spec`。`picks` 表示各席实际领取的开局选项，空串按未指定计算。完整用法见[条件与席位](query.md)。
+
+开发版 `sts2_catalog` 可用 `effects` 指定要查的物品池，例如 `{"effects":"attachedCurse","query":"羞耻"}`。将[骨骰示例](../examples/phase-b.json)作为 `sts2_search` 的参数即可测试方案选择和计分。将其中的 `spec` 和 `seed` 交给 `sts2_inspect` 或 `sts2_route_guide` 可复算同一方案。不要同时传 `spec` 和顶层 `party` 或 `filter`。详见[结果查询](phase-b.md)。
 
 ### 示例
 

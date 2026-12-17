@@ -15,7 +15,8 @@ use std::collections::BTreeSet;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Guide {
-    party: Party,
+    party: Option<Party>,
+    spec: Option<Value>,
     seed: String,
     filter: Option<Rule>,
 }
@@ -431,22 +432,42 @@ fn personal(run: &Run<'_>, n: &Rule, i: usize, steps: &mut Steps) {
 impl Guide {
     pub(super) fn run(self) -> Result<Value, String> {
         use Kind::*;
+        let (base, filter, program) = match (self.party, self.filter, self.spec) {
+            (Some(p), f, None) => (p, f, None),
+            (None, None, Some(raw)) => {
+                let (p, f, s) = crate::spec::Program::compile(raw)?;
+                (p, Some(f), Some(s))
+            }
+            _ => return Err("路线需要 spec 或 party，不能混用两种格式。".into()),
+        };
         let inspection = Inspection {
-            party: self.party,
+            party: base,
             seed: self.seed,
         };
         let code = inspection.normalized_seed(false)?;
-        let party = &inspection.party;
-        if let Some(filter) = &self.filter {
+        let choice = program.as_ref().and_then(|s| s.best(&code, true));
+        let party = match (&program, &choice) {
+            (Some(s), Some(m)) => s.party(m.index),
+            _ => &inspection.party,
+        };
+        if program.is_none()
+            && let Some(filter) = &filter
+        {
             filter.validate(party)?;
         }
         let run = Run::new(&code, party);
         if !run.can_pick() {
             return Err("本局未提供指定的开局选项。请清除领取设置后再分析。".into());
         }
-        let matched = self.filter.as_ref().map(|n| n.matches(&run));
+        let matched = if program.is_some() {
+            Some(choice.is_some())
+        } else {
+            filter.as_ref().map(|n| n.matches(&run))
+        };
         let mut evidence = Evidence::default();
-        if let Some(filter) = &self.filter {
+        if matched == Some(true)
+            && let Some(filter) = &filter
+        {
             evidence.visit(filter, &run, None);
         }
         let release = party.version.release();
@@ -520,6 +541,14 @@ impl Guide {
             "可选只表示出现。换选项或实际领取扭蛋、卷轴等会影响奖励，请指定领取后重新核对。",
         );
         let mut event_targets: [BTreeSet<&str>; 3] = std::array::from_fn(|_| BTreeSet::new());
+        if let Some(m) = &choice {
+            steps.note(
+                0,
+                4,
+                &format!("领取方案 {} · 本次加分 {}", m.index + 1, m.score),
+            );
+            include_draws(&m.explain, &mut steps, &mut event_targets);
+        }
         let mut first_shop = false;
         let mut fights = false;
         for (n, seat) in evidence.hits {
@@ -598,8 +627,127 @@ impl Guide {
             );
         }
         let (items, text) = steps.finish(&run, header);
-        Ok(
-            json!({"seed":code,"version":version,"party":party,"matches":matched,"steps":items,"text":text}),
-        )
+        let mut result = json!({"seed":code,"version":version,"party":party,"matches":matched,"steps":items,"text":text});
+        if let Some(m) = choice {
+            m.annotate(&mut result, false);
+        }
+        Ok(result)
+    }
+}
+
+fn include_draws<'a>(
+    explanation: &'a Value,
+    steps: &mut Steps,
+    targets: &mut [BTreeSet<&'a str>; 3],
+) {
+    let label = |v: &Value| name(v.as_str().unwrap_or("")).to_string();
+    let labels = |v: &Value| {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .map(label)
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    for entry in explanation["witnesses"].as_array().into_iter().flatten() {
+        let x = &entry["result"];
+        let path = entry["path"].as_str().unwrap_or("");
+        let bonus = explanation["bonusHits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|b| b == path || path.strip_prefix(b).is_some_and(|s| s.starts_with('.')));
+        let act = x["act"].as_u64().unwrap_or(0) as usize;
+        let mut parts = Vec::new();
+        if bonus {
+            parts.push("可选加分".into());
+        }
+        if let Some(i) = entry["seat"].as_u64() {
+            parts.push(format!("P{i}"));
+        }
+        match x["kind"].as_str().unwrap_or("") {
+            "opening" => {
+                let opening = &x["opening"];
+                parts.push(format!("预览 {}", label(&opening["root"])));
+                for step in opening["steps"].as_array().into_iter().flatten() {
+                    let mut line = vec![label(&step["id"])];
+                    for k in ["relics", "potions"] {
+                        if let Some(items) = step.get(k) {
+                            line.push(labels(items));
+                        }
+                    }
+                    for group in step["groups"].as_array().into_iter().flatten() {
+                        line.push(format!("可选 {}", labels(&group["cards"])));
+                    }
+                    for pair in step["transforms"].as_array().into_iter().flatten() {
+                        line.push(format!("{} → {}", label(&pair[0]), label(&pair[1])));
+                    }
+                    if let Some(changes) = step["changes"].as_array() {
+                        line.extend(
+                            changes
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(|s| format!("{}{}", &s[..1], name(&s[1..]))),
+                        );
+                    }
+                    parts.push(line.join(" / "));
+                }
+                if !labels(&opening["curses"]).is_empty() {
+                    parts.push(format!(
+                        "末尾附带 {}，结算后留下 {}",
+                        labels(&opening["curses"]),
+                        labels(&x["final_curses"])
+                    ));
+                }
+            }
+            "ancient" => {
+                parts.push(format!(
+                    "{} · {}",
+                    label(&x["offer"]["ancient"]),
+                    labels(&x["offer"]["options"])
+                ));
+                if !x["cape"].is_null() {
+                    parts.push(format!("披风双诅咒 {}", labels(&x["cape"]["curses"])));
+                }
+            }
+            "outcome" | "eventorder" => {
+                for point in [x, &x["a"], &x["b"]] {
+                    if let Some(id) = point["event"].as_str() {
+                        if !bonus {
+                            targets[act - 1].insert(id);
+                        }
+                        parts.push(format!("{}（原始第 {} 位）", name(id), point["raw"]));
+                    }
+                }
+                if let Some(b) = x["branch"].as_str() {
+                    for pair in x["transforms"].as_array().into_iter().flatten() {
+                        parts.push(format!("{} → {}", label(&pair[0]), label(&pair[1])));
+                    }
+                    parts.push(format!("选择 {b} · {}", labels(&x["items"])));
+                }
+            }
+            _ => continue,
+        }
+        for gate in explanation["gated"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| g["path"] == path && g["seat"] == entry["seat"])
+        {
+            parts.extend(
+                gate["requires"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        steps.add(
+            act,
+            if act == 0 { 30 } else { 2 },
+            json!({"kind":"effect","path":path,"bonus":bonus,"text":parts.join(" · ")}),
+        );
     }
 }

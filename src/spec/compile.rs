@@ -82,10 +82,16 @@ impl Values {
             any: ids(&self.any)?,
             none: ids(&self.none)?,
         };
-        ensure(
-            !out.all.iter().chain(&out.any).any(|x| out.none.contains(x)),
-            "同一项不能既要又排除。",
-        )?;
+        let mut seen = BTreeSet::new();
+        for &id in &out.all {
+            ensure(
+                seen.insert(id) || self.multiset,
+                "重复目标只允许出现在多重集中。",
+            )?;
+        }
+        for &id in out.any.iter().chain(&out.none) {
+            ensure(seen.insert(id), "同一项不能在不同结果组中重复出现。")?;
+        }
         Ok(out)
     }
 }

@@ -153,3 +153,46 @@
   .meter { gap:1px; }
   .meter i { width:3px; }
 }
+
+/* Drill-downs stay inside the card so changing one seat never hides the query. */
+.drill-box, .scenario, .effect-box, .proof-list > div {
+  padding: .75rem; border: 1px solid var(--line2); border-radius: 10px;
+  background: rgba(231,192,122,.035); min-width: 0; overflow-wrap: anywhere;
+}
+.drill-box, .scenarios, .scenario, .draws, .drill-pin, .proof-list, .draw-seat[open], .branch-list[open] {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: .55rem;
+}
+.drill-box, .drill-order, .scenarios { margin-top: .45rem; }
+.drill-box p, .draws h3, .draws h4, .draws p, .scenarios p { margin: 0; }
+.drill-heading, .drill-opts, .drill-order, .drill-pin-title, .pin-target, .gate-checks label {
+  display: flex; gap: .45rem; flex-wrap: wrap; align-items: center; min-width: 0;
+}
+.drill-order > *, .drill-type, .pin-target > span { flex: 1 1 8rem; min-width: 0; }
+.drill-heading, .drill-pin-title, .pin-target { justify-content: space-between; }
+.drill-box strong, .draws h4, .proof-list b, .scenario-label, .draw-seat summary, .effect-box.selected b { color: var(--gold2); }
+.drill-pin { border-top: 1px solid var(--line); padding-top: .4rem; gap: .25rem; }
+.drill-pin-title { font-size: .85rem; }
+.drill-opts input[type=number] { width: 5.6rem; margin-inline: .25rem; }
+.drill-box select, .drill-order select, .outcome-branch, .scenario select { max-width: 100%; min-width: 0; text-overflow: ellipsis; }
+.drill-opts label, .gate-checks label { font-size: .82rem; }
+.drill-order select, .drill-box select { font-size: .85rem; }
+.pin-target { text-align: left; white-space: normal; line-height: 1.6; overflow-wrap: anywhere; }
+.draws { gap: .75rem; }
+.draws .effect-box { border-color: var(--line); font-size: .875rem; }
+.draws .effect-box.selected { border-color: var(--gold); }
+.draw-seat summary, .branch-list summary { min-height: 2.6rem; }
+.effect-box p, .proof-list p { margin-top: .3rem; }
+.effect-box .hint, .proof-list .hint { font-size: .8rem; color: var(--muted); }
+.scenario-label { display: block; padding-bottom: .35rem; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  .drill-box, .effect-box, .scenario { padding: .6rem; }
+  .drill-order select, .drill-box select, .pin-target { min-height: 42px; }
+  .drill-order select, .transform-src { width: 100%; }
+}
+
+.origin-select { display: grid; grid-template-columns: auto minmax(0,1fr); align-items: center; gap: .6rem; }
+
+#relax { border: 1px solid var(--line); border-radius: 10px; padding: .45rem .75rem; margin-bottom: .65rem; }
+#relaxFactor, #relaxItems > div:first-child b { color: #ffb49c; }
+#relaxItems > div { display: grid; line-height: 1.6; margin: .5rem 0; font-size: .85rem; overflow-wrap: anywhere; }
+#relax p { font-size: .78rem; color: var(--muted); margin: .65rem 0 .2rem; }

@@ -171,7 +171,7 @@ async function run() {
     assert.match(shopGuide,/连续打完 1 场普通战/);
     assert.match(shopGuide,/留足金币/);
     assert.match(shopGuide,/开局 99 金 \+ 普通战 15 金，预计有 114 金。单买这件够用/);
-    assert.deepEqual(requests.at(-1), {seed:'CX79FHSKHB1L', party:requests[0].party});
+    assert.deepEqual(requests.at(-1), {seed:'CX79FHSKHB1L', party:requests[0].party,details:true});
     await click('[data-key=why]');
     assert.match(await el('.tabpanel').innerText(), /满足当前全部条件/);
     await click('#close');
@@ -257,6 +257,7 @@ async function run() {
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     assert.deepEqual(errors, []);
     await require('./editor-ui.cjs')(browser,origin);
+    await require('./phase-b-ui.cjs')(browser,origin);
     console.log('Service browser passed: event ranks and route clipboard, shop guide, reuse/fresh, Beta switching, compact gzip, detail retry/cache, rate limit, partial retry, cancellation, GPU advisory, saved, mobile');
   } finally {
     service.kill();

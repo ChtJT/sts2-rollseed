@@ -138,6 +138,80 @@ def functional(mb):
         print(json.dumps(dict(test="identity/rotation/partial/fresh/inspect",peak_mib=metrics(proc)[1])))
 
 
+def programs(mb):
+    """A score, an ordering of picks, and a detail view must never cross keys."""
+    from copy import deepcopy
+    example = Path(__file__).resolve().parents[1] / "examples" / "phase-b.json"
+    q = json.loads(example.read_text(encoding="utf-8"))
+    seed, spec = q["start"], q["spec"]
+
+    def inspect(port, query, state):
+        conn, response = open_stream(port, query, "/api/inspect", compressed=True)
+        with contextlib.closing(conn):
+            assert response.getheader("X-Spirelens-Inspect") == state
+            body = response.read()
+            return json.loads(gzip.decompress(body) if response.getheader("Content-Encoding") else body)
+
+    def reject(port, query, path="/api/search"):
+        conn, res = open_stream(port, query, path, status=400)
+        with contextlib.closing(conn):
+            assert json.load(res)["error"]
+
+    with service("--cache-mb", str(mb)) as (port, _):
+        explicit = search(port, q, "direct", True)
+        assert hits(explicit) == [seed]
+        hit = explicit[-1]["results"][0]
+        assert hit["compact"] and "explain" not in hit and "effects" not in hit["players"][0]
+        assert hit["score"] == 5 and hit["scenario"] == 2 and hit["bonus"]["hits"] == [0]
+        first = dict(q, start="")
+        reused = search(port, first, "leader")[0]
+        assert reused["cached"] == 1 and reused["results"] == [hit]
+        assert reused["start"] == reused["next"] and reused["scanned"] == 0
+        assert not search(port, dict(first, budget=1, fresh=True), "direct")[0].get("cached")
+        assert not search(port, dict(q, start=explicit[-1]["next"]), "direct")[0].get("cached")
+
+        iq = dict(seed=seed, spec=spec)
+        original = inspect(port, iq, "miss")
+        assert original["matched"] and original["score"] == 5 and original["scenario"] == 2
+        assert original["explain"]["witnesses"] and original["players"][0]["effects"]
+        assert inspect(port, iq, "hit") == original
+        plain = dict(seed=seed, party=spec["party"])
+        assert "effects" not in inspect(port, plain, "miss")["players"][0]
+        assert "effects" in inspect(port, dict(plain, details=True), "miss")["players"][0]
+        assert "effects" not in inspect(port, plain, "hit")["players"][0]
+
+        for score, scene in ((4, 2), (5, 1)):
+            changed = deepcopy(q)
+            changed["spec"]["root"]["children"][1]["weight"] = score
+            if scene == 1:
+                changed["spec"]["scenarios"].reverse()
+            assert not search(port, dict(changed, start="", budget=1))[0].get("cached")
+            row = search(port, changed, "direct")[-1]["results"][0]
+            probe = inspect(port, dict(iq, spec=changed["spec"]), "miss")
+            assert (row["score"], row["scenario"]) == (score, scene)
+            assert (probe["score"], probe["scenario"]) == (score, scene)
+        assert inspect(port, iq, "hit") == original
+
+        reject(port, dict(q, filter=AREA))
+        reject(port, dict(q, party=PARTY))
+        reject(port, dict(iq, party=PARTY), "/api/inspect")
+        reject(port, dict(q, start=explicit[-1]["next"], budget=100000001))
+        reject(port, dict(q, spec=dict(spec, scenarios=spec["scenarios"] * 3)))
+        reject(port, dict(q, spec=dict(spec, schema=3)))
+        deep = spec["root"]
+        for _ in range(11):
+            deep = dict(op="not", children=[deep])
+        reject(port, dict(q, spec=dict(spec, root=deep)))
+        big = dict(op="any", children=[dict(card="map", slots=dict(value=dict(all=["Overgrowth"])))] * 100)
+        reject(port, dict(q, spec=dict(spec, root=big)))
+        assert inspect(port, iq, "hit") == original
+
+    with service("--cache-mb", "0") as (port, _):
+        assert search(port, q, "direct")[-1]["results"] == [hit]
+        assert inspect(port, iq, None) == original
+    print(json.dumps(dict(test="spec/compact/ranking/cache/limits", passed=True)))
+
+
 def persistence():
     with tempfile.TemporaryDirectory(prefix="spirelens-cache-") as temp:
         f=Path(temp)/"seeds.jsonl"
@@ -277,6 +351,7 @@ if __name__=="__main__":
         parser.error("Enable assertions. Choose 1–128 rooms and 1–128 MiB.")
     exe=str(args.program.resolve())
     functional(args.cache_mb)
+    programs(args.cache_mb)
     persistence()
     flights(args.rooms,args.threads,args.cache_mb)
     cancellation(args.cache_mb)

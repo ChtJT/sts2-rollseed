@@ -71,6 +71,14 @@ static CHOICES: LazyLock<BTreeMap<Id, Vec<Id>>> = LazyLock::new(|| {
         }
     }
     pools.remove("OROBAS_SPECIAL");
+    let mut targets = pools["cards"].clone();
+    targets.extend(data.transform_curses.iter().copied());
+    let mut sources = targets.clone();
+    sources.extend(data.extra_sources.iter().copied());
+    sources.extend(pools["source"].iter().copied());
+    sources.retain(|id| !data.unselectable.contains(id));
+    pools.insert("eventSources", sources);
+    pools.insert("eventTargets", targets);
     pools
         .into_iter()
         .map(|(k, v)| (k, v.into_iter().collect()))

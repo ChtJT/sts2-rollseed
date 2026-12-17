@@ -121,6 +121,20 @@ def protocol(c):
 def domain(c):
     catalog = c.tool("catalog")
     assert len(catalog["versions"]) == 3 and catalog["version"] == PARTY["version"]
+    assert "branches" in catalog["effects"] and "attachedCurse" in catalog["effects"]
+    curse = c.tool("catalog", {"effects": "attachedCurse", "query": "羞耻"})
+    assert curse["total"] == 1 and curse["items"][0]["value"] == "SHAME"
+    special = json.loads((ROOT / "examples" / "phase-b.json").read_text())
+    hit = c.tool("search", special)
+    assert hit["ranking"] == [special["start"]] and hit["results"][0]["score"] == 5
+    args = {"spec": special["spec"], "seed": special["start"]}
+    r = c.tool("inspect", args)
+    assert r["matched"] and r["scenario"] == 2 and r["players"][0]["pick"] == "neows_bones"
+    guide = c.tool("route_guide", args)
+    assert guide["matches"] and "羞耻" in guide["text"] and guide["score"] == 5
+    for method in ["inspect", "route_guide"]:
+        c.tool(method, {**args, "party": PARTY}, fails=True)
+    c.tool("search", {**special, "party": PARTY}, fails=True)
     for release in catalog["versions"]:
         party = {**PARTY, "version": release["version"]}
         inventory = c.tool("catalog", {"party": party})

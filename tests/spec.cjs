@@ -95,7 +95,7 @@ for(const mutate of [
   x=>x.root.children[0].who={mode:'seat',list:[4]},x=>x.root.children[0].floor={from:2},
   x=>x.root.children[0].card='__proto__',x=>x.root.children[0].kind='toString',
   x=>x.root.children[0].act=2,x=>x.root.children[0].position.to=2,
-  x=>x.scenarios[0].picks[0]='neows_bones',
+  x=>x.scenarios.push({picks:[...x.scenarios[0].picks]}),
   x=>x.root.children[0].slots.value.none=['<script>'],x=>x.root.children[0].weight=9,
   x=>x.party.players=Array(8).fill('Silent'),x=>x.scenarios[0].picks.push('abc')
 ]) {

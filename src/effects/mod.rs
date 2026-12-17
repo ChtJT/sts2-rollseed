@@ -32,6 +32,9 @@ struct Tables<'a> {
     personal: Map<'a, Map<'a, Vec<&'a str>>>,
     neow: Vec<&'a str>,
     curse: Vec<&'a str>,
+    transform_curses: Vec<&'a str>,
+    extra_sources: Vec<&'a str>,
+    unselectable: Vec<&'a str>,
     ancients: Map<'a, Vec<Vec<&'a str>>>,
     tome: Map<'a, &'a str>,
 }

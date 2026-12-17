@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 pub(super) struct Lookup {
     party: Option<Party>,
     kind: Option<Kind>,
+    effects: Option<String>,
     act: Option<usize>,
     who: Option<i8>,
     query: String,
@@ -66,6 +67,53 @@ impl Lookup {
         {
             return Err("目录每页可查 1–100 项，幕数为 1–3，关键词最长 80 字。".into());
         }
+        if let Some(key) = self.effects {
+            if version != Version::Beta115
+                || self.kind.is_some()
+                || self.act.is_some()
+                || self.tier.is_some()
+                || self.who.is_some()
+            {
+                return Err(
+                    "下钻目录仅支持 0.115.0。使用 effects 时请勿指定常规类型、幕或席位。".into(),
+                );
+            }
+            let data = crate::effects::catalog();
+            let pool = if key == "branches" {
+                &data["branches"]
+            } else {
+                &data["choices"][&key]
+            };
+            let words = self.query.to_lowercase();
+            let candidates = pool
+                .as_array()
+                .ok_or("未知的下钻池。")?
+                .iter()
+                .filter_map(|item| {
+                    let label = item.as_str().or_else(|| item["event"].as_str())?;
+                    let text = format!(
+                        "{} {} {}",
+                        label,
+                        name(label),
+                        item["branch"].as_str().unwrap_or("")
+                    );
+                    if !text.to_lowercase().contains(&words) {
+                        return None;
+                    }
+                    Some(if item.is_string() {
+                        json!({"value":label,"name":name(label)})
+                    } else {
+                        item.clone()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let total = candidates.len();
+            let end = self.offset.saturating_add(limit);
+            return Ok(
+                json!({"version":version,"effects":key,"total":total,"next_offset":(end<total).then_some(end),
+               "items":candidates.into_iter().skip(self.offset).take(limit).collect::<Vec<_>>()}),
+            );
+        }
         let Some(kind) = self.kind else {
             if self.who.is_some()
                 || self.tier.is_some()
@@ -79,8 +127,19 @@ impl Lookup {
                 .keys()
                 .map(|id| json!({"id":id,"name":name(id)}))
                 .collect();
+            let mut pools = vec![];
+            if version == Version::Beta115 {
+                pools.extend(
+                    crate::effects::catalog()["choices"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .cloned(),
+                );
+                pools.push("branches".into());
+            }
             return Ok(
-                json!({"versions":catalog::RELEASES,"version":version,"party":party,
+                json!({"versions":catalog::RELEASES,"version":version,"party":party,"spec_schema":2,"effects":pools,
                 "heroes":heroes,"kinds":kinds(version),"groups":["all","any","not","players"],
                 "detailed_rewards":version.detailed_rewards(),"merchant":data.merchant.is_some(),
                 "event_rules":!data.event_rules.is_empty(),

@@ -1,0 +1,76 @@
+{
+  "spec": {
+    "schema": 2,
+    "party": {
+      "version": "0.115.0",
+      "players": [
+        "Ironclad"
+      ],
+      "ascension": 0
+    },
+    "scenarios": [
+      {
+        "picks": [
+          ""
+        ]
+      },
+      {
+        "picks": [
+          "neows_bones"
+        ]
+      }
+    ],
+    "root": {
+      "op": "all",
+      "children": [
+        {
+          "card": "neow",
+          "slots": {
+            "option": {
+              "all": [
+                "neows_bones"
+              ]
+            }
+          },
+          "children": [
+            {
+              "card": "neowBones",
+              "slots": {
+                "direct": {
+                  "all": [
+                    "LOST_COFFER"
+                  ]
+                },
+                "attachedCurse": {
+                  "all": [
+                    "SHAME"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "card": "neow",
+          "take": true,
+          "slots": {
+            "option": {
+              "all": [
+                "neows_bones"
+              ]
+            }
+          },
+          "mode": "bonus",
+          "weight": 5
+        }
+      ]
+    },
+    "rank": {
+      "by": "bonus",
+      "tiebreak": "seed"
+    }
+  },
+  "start": "R93J1P8CQA34",
+  "limit": 1,
+  "budget": 10
+}

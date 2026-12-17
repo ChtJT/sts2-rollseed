@@ -259,7 +259,12 @@ impl Service {
     pub fn reserve_inspection(&self) -> Option<OwnedSemaphorePermit> {
         self.inspect_slots.clone().try_acquire_owned().ok()
     }
-    pub fn prepare(&self, q: Query) -> Result<Scan, String> {
+    pub fn prepare(&self, mut q: Query) -> Result<Scan, String> {
+        // A detailed explanation may include evidence for every seat of
+        // every predicate. Bound fan-out by serving it only on /api/inspect.
+        if q.spec.is_some() {
+            q.compact = true;
+        }
         if q.workers != 0 {
             return Err("服务统一分配 CPU，请将 workers 设为 0 或省略。".into());
         }

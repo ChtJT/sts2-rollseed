@@ -34,7 +34,7 @@ static ENGINE: LazyLock<Key> = LazyLock::new(|| {
     hash.update(include_bytes!("../data/effects115.json"));
     // Increment with spec semantics between releases. Hash the published
     // data itself, never compile the Rust sources into a shipped binary.
-    hash.update(b"spec-2-effects-1");
+    hash.update(b"spec-2-effects-2");
     serde_json::to_writer(&mut hash, &spirelens::effects::catalog()).unwrap();
     for release in RELEASES {
         serde_json::to_writer(&mut hash, &release).unwrap();

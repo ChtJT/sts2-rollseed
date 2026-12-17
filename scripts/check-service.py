@@ -144,7 +144,7 @@ def check_proxy():
             call(port, "/", host=HOST, origin="https://invalid.example", secret=key, status=403)
             call(port, "/", host="invalid.example", origin=SITE, secret=key, status=403)
             cfg["secret"] = key
-            for path in ["/", "/app.js", "/style.css", "/tower.svg", "/history.js", "/search.js", "/route.js", "/spec.js", "/editor.js", "/editor.css", "/api/catalog"]:
+            for path in ["/", "/app.js", "/style.css", "/tower.svg", "/history.js", "/search.js", "/route.js", "/effects.js", "/spec.js", "/drill.js", "/editor.js", "/editor.css", "/api/catalog"]:
                 raw = call(port, path, **cfg)
                 assert key.encode() not in raw
                 assert gzip.decompress(call(port, path, encoding="gzip", **cfg)) == raw

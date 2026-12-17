@@ -44,7 +44,10 @@ impl Compiler<'_> {
             "neow" => ("opening", &["children", "take", "slots"]),
             "ancient" => ("ancient", &["children", "excluded", "take", "slots"]),
             "eventOrder" => ("eventorder", &["a", "b", "rel", "k", "basis"]),
-            "eventOutcome" => ("outcome", &["event", "branch", "slots"]),
+            "eventOutcome" => (
+                "outcome",
+                &["event", "branch", "slots", "sources", "colorless"],
+            ),
             _ => return Err("未知下钻类型。".into()),
         };
         let mut names = vec![
@@ -179,9 +182,33 @@ impl Compiler<'_> {
                 } else {
                     grade = "gated";
                 }
+                let transform = b.stream == "E" && b.items.is_empty();
+                ensure(
+                    transform || (n.get("sources").is_none() && n.get("colorless").is_none()),
+                    "只有变牌分支可以指定原牌和无色解锁。",
+                )?;
+                let mut sources = Vec::new();
+                if n.get("sources").is_some() {
+                    let raw = array(n, "sources")?;
+                    ensure(raw.len() == b.count, "请按变牌顺序填写每张原牌。")?;
+                    for src in raw {
+                        let id = src.as_str().ok_or("需要原牌 ID。")?;
+                        sources.push(match id {
+                            "STRIKE_*" => "STRIKE_*",
+                            "DEFEND_*" => "DEFEND_*",
+                            _ => pool_id("eventSources", id).ok_or("原牌未知或不可变牌。")?,
+                        });
+                    }
+                }
+                let colorless = n
+                    .get("colorless")
+                    .map(|_| number(n, "colorless", 5, 0, 5).map(|x| x as u8))
+                    .transpose()?;
                 let values = self.values(&n["slots"][&key])?;
                 let items = if b.items.is_empty() {
-                    values.resolve(|id| pool_id(b.slot, id))?
+                    values.resolve(|id| {
+                        pool_id(if transform { "eventTargets" } else { b.slot }, id)
+                    })?
                 } else {
                     values
                         .resolve(|id| b.items.iter().copied().find(|x| effects::same_id(x, id)))?
@@ -190,7 +217,12 @@ impl Compiler<'_> {
                     items.all.len() <= b.count,
                     "必选物品数超过该事件分支的数量。",
                 )?;
-                Check::Outcome { branch: b, items }
+                Check::Outcome {
+                    branch: b,
+                    items,
+                    sources,
+                    colorless,
+                }
             }
         };
         ensure(

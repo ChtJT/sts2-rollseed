@@ -18,12 +18,14 @@ const SpireEditor=(()=>{
   const match=(a,b)=>SpireTasks.canonical(a)===SpireTasks.canonical(b);
   const tag=state=>h('span',{class:'proof '+state,text:labels[state]});
   const opts=entries=>entries.map(([value,label])=>h('option',{value,text:label}));
-  const activeVersion=()=>S.version==='0.115.0';
+  const activeVersion=()=>SpireDrill.enabled();
   const selected=n=>V.values(n).all;
 
   // A draft may be incomplete (for instance an empty group between edits).
   // Executable records and share codes go through the stricter compiler.
   function safeDraft(root) {
+    if(root?.alternatives && !(Array.isArray(root.alternatives) && root.alternatives.length<=3 &&
+      root.alternatives.every(p=>Array.isArray(p) && p.length<=4 && p.every(x=>typeof x==='string')))) return false;
     let left=100;
     function check(n,d=0) {
       if (!n || typeof n.kind!=='string' || --left<0 || d>10) return false;
@@ -31,11 +33,17 @@ const SpireEditor=(()=>{
         n.children.length<=100 && n.children.every(c=>check(c,d+1));
       return Object.hasOwn(KINDS,n.kind) && !n.children && typeof n.value==='string' &&
         (!Object.hasOwn(n,'scope') || ['atLeast','same','cover'].includes(n.scope) && n.who===0) &&
-        (n.kind!=='outcome' || typeof n.source==='string' && Object.hasOwn(V.actions,n.source)) &&
+        (n.kind!=='outcome' || typeof n.source==='string' && Object.hasOwn(V.actions,n.source) &&
+          (!n.sources || Array.isArray(n.sources) && n.sources.length<=2 && n.sources.every(s=>typeof s==='string'))) &&
         [1,2,3].includes(n.act) && ['Common','Uncommon','Rare'].includes(n.tier) &&
         [n.from,n.to,n.who].every(Number.isSafeInteger) &&
         (!n.values || V.buckets.every(k=>Array.isArray(n.values[k]) && n.values[k].length<=100 &&
           n.values[k].every(x=>typeof x==='string'))) &&
+        (!n.deep || ['opening','ancient'].includes(n.kind) && n.deep.on===n.value && Array.isArray(n.deep.rules) &&
+          n.deep.rules.length<=100 && (!n.deep.excluded||Array.isArray(n.deep.excluded)) &&
+          n.deep.rules.every(r=>r && typeof r.value==='string' && Object.hasOwn(V.effects.pins,r.field) &&
+            (!r.values||V.buckets.every(k=>Array.isArray(r.values[k]) && r.values[k].length<=100 && r.values[k].every(x=>typeof x==='string'))))) &&
+        (!n.order || ['eventstatic','event'].includes(n.kind) && ['before','immediately','effectiveK'].includes(n.order.rel)) &&
         (!n.drill || n.kind==='opening' && n.drill.kind==='capsule' && check(n.drill,d+1));
     }
     return root && Object.hasOwn(GROUPS,root.kind) && check(root);
@@ -48,9 +56,9 @@ const SpireEditor=(()=>{
       if (out.size) return {problems:out,plan:null};
       const spec=V.capture(tree,partyBody());
       const plan=V.compile(spec,S.version);
-      const conflict=V.conflict(plan.filter,plan.party,cat);
+      const conflict=plan.advanced?'':V.conflict(plan.filter,plan.party,cat);
       if (conflict) throw Error(conflict);
-      if (plan.party.picks.some(x=>x && (x==='neows_bones'||!openings(plan.party).includes(x)))) {
+      if (spec.scenarios.some(s=>s.picks.some(x=>x && (x==='neows_bones'&&!activeVersion() || !openings(plan.party).includes(x))))) {
         throw Error('领取方案在当前队伍中不可用。');
       }
       return {problems:out,plan:{...plan,spec}};
@@ -82,7 +90,7 @@ const SpireEditor=(()=>{
         if (spec) {
           const plan=V.compile(spec,party.version);
           if (match(plan.party,party) && (!item.filter || match(item.filter,plan.filter)))
-            return {party,tree:plan.filter,spec,bonuses:plan.bonuses,bonusOnly:plan.bonusOnly};
+            return {party,tree:plan.filter,spec,advanced:plan.advanced,bonuses:plan.bonuses,bonusOnly:plan.bonusOnly};
         }
       } catch { /* Keep the seed available without trusting malformed conditions. */ }
     }
@@ -134,7 +142,7 @@ const SpireEditor=(()=>{
     return allowed;
   }
   function modeControl(n) {
-    const locked=n.kind==='outcome';
+    const locked=V.effects.stateful(n);
     if (!locked && !canBonus(n) && n.mode!=='bonus') return null;
     return h('div',{class:'mode-controls'},
       h('select',{class:'mode',value:n.mode||'must','aria-label':'必选或加分',disabled:locked,
@@ -146,9 +154,10 @@ const SpireEditor=(()=>{
   }
   function seatControl(n,set) {
     const options=[['0','任一人'],['-1','全员'],...S.party.players.map((_,i)=>[String(i+1),seatName(i)]),
-      ['atLeast','至少 K 人'],['same','同一人'],['cover','跨人互补']];
+      ['atLeast','至少 K 人'],['same','同一人'],...(n.deep||n.drill||n.kind==='outcome'?[]:[['cover','跨人互补']])];
     return [h('select',{class:'who','aria-label':'玩家',value:n.scope||String(n.who),onchange:e=>{
       const v=e.target.value;
+      if(v!=='cover') delete n.distinct;
       if (['atLeast','same','cover'].includes(v)) {
         n.scope=v;
         if (v==='atLeast') n.min=Math.min(S.party.players.length,n.min||2);
@@ -160,7 +169,14 @@ const SpireEditor=(()=>{
   }
   function branchControl(n,set) {
     return h('select',{class:'outcome-branch','aria-label':'事件分支',value:n.source,
-      onchange:e=>{delete n.values;set({source:e.target.value},true);}},
+      onchange:e=>{
+        const was=V.effects.stateful(n);
+        delete n.values;
+        delete n.sources;delete n.colorless;
+        n.source=e.target.value;
+        if(V.effects.stateful(n)) n.mode='bonus';else if(was) delete n.mode;
+        set({},true);
+      }},
       opts(Object.entries(V.actions).map(([id,a])=>[id,a.label])));
   }
   function toolbar(n,parent) {
@@ -210,13 +226,15 @@ const SpireEditor=(()=>{
     if (parent) {parent.children.splice(parent.children.indexOf(n),1);prune(parent);}
   }
 
-  function multiPicker(n,bound,bucket) {
-    const list=choiceGroups(n,bound), temp=clone(n);
+  function multiPicker(n,bound,bucket,custom=null) {
+    const list=custom?[custom]:choiceGroups(n,bound), temp=clone(n);
     const input=h('input',{class:'filter',type:'search',placeholder:'搜索中文名或 ID',spellcheck:'false',autocomplete:'off'});
     const toggle=h('div',{class:'segments buckets',role:'group','aria-label':'目标规则'});
     const panel=h('div',{class:'pickerlist'});
     const line=h('div',{class:'chosen'});
     const done=h('button',{class:'primary',text:'完成',onclick:()=>{
+      if ((n.deep||n.order) && (V.flat(temp).length!==1||V.values(temp).all[0]!==n.value))
+        return toast('先移除下钻或相对顺序，再修改来源。',true);
       if (n.drill && !canDrill(temp)) return toast('请先移除扭蛋子项，再更换或排除父项。',true);
       n.value=temp.value;
       if (temp.values) n.values=temp.values;else delete n.values;
@@ -237,7 +255,7 @@ const SpireEditor=(()=>{
         if (!items.length) continue;
         parts.push(h('section',{},h('h4',{text:g.label+' · '+items.length}),h('div',{class:'chips'},items.map(id=>{
           const present=V.buckets.find(k=>sets[k].includes(id));
-          const note=n.kind==='opening'?openingTag(id):eventHint({...n,value:id},S.party.players.length,cat.data.event_rules);
+          const note=custom?'':n.kind==='opening'?openingTag(id):eventHint({...n,value:id},S.party.players.length,cat.data.event_rules);
           return h('button',{title:id,class:'chip'+(present?' on '+present:''),'aria-pressed':String(!!present),onclick:()=>{
             V.selection(temp,bucket,id,bucket===present);draw();
           }},(present?buckets[present]+' · ':'')+name(id),note?h('small',{text:note}):null);
@@ -248,11 +266,12 @@ const SpireEditor=(()=>{
     }
     draw();
     input.oninput=draw;
-    modal('选择'+KINDS[n.kind].label,h('div',{class:'picker multiple'},toggle,input,line,panel,
+    modal('选择'+(custom?.label||KINDS[n.kind].label),h('div',{class:'picker multiple'},toggle,input,line,panel,
       h('div',{class:'row'},h('small',{text:'点击移动目标，再次点击取消。'}),done)));
     input.focus();
   }
   function targetControls(n,bound) {
+    if (n.deep||n.order) return null;
     const set=V.values(n);
     return h('div',{class:'target-controls'},
       h('div',{class:'target-buttons'},V.buckets.map(k=>h('button',{class:'bucket '+k,
@@ -268,20 +287,29 @@ const SpireEditor=(()=>{
     const items=[];
     const note=(text,kind='hint')=>items.push(h('p',{class:kind,text}));
     if (n.mode==='bonus') note('只在返回结果里按权重加分，不影响哪些种子通过。');
-    if (n.scope==='cover') note('不同玩家可分别命中目标，同一人也可命中多项。要求不同玩家暂未开放。');
+    if (n.scope==='cover') {
+      note('不同玩家可分别命中目标。');
+      if(activeVersion()) items.push(h('label',{class:'receive'},h('input',{type:'checkbox',checked:n.distinct,
+        onchange:e=>{n.distinct=e.target.checked;changed();}}),'每个必选目标交给不同玩家'));
+    }
     if (n.scope==='same') note('这张卡上的所有目标由同一人完成。跨卡绑定请在逻辑视图中创建同一人组。');
-    if (n.kind==='outcome') note('受前序战斗奖励或个人遗物袋影响。当前引擎没有事件结果，记为未知，暂计 0 分。','state-note');
+    items.push(...SpireDrill.controls(n));
     if (n.kind==='opening') {
       const pick=selected(n).length===1 && selected(n)[0];
       const positions=S.party.players.map((_,i)=>i).filter(i=>n.who===-1 || n.who===i+1 || S.party.players.length===1);
-      if (pick && pick!=='neows_bones' && !bound && n.mode!=='bonus') {
+      if (pick && (pick!=='neows_bones'||activeVersion()) && !bound && n.mode!=='bonus') {
         const exact=positions.length && !n.scope;
         const checked=exact && positions.every(i=>S.party.picks[i]===pick);
         items.push(h('label',{class:'receive'},h('input',{type:'checkbox',checked:!!checked,disabled:!exact,
           onchange:e=>{for(const i of positions) S.party.picks[i]=e.target.checked?pick:'';changed(true);}}),
           '领取并推算后续',h('small',{text:!exact?'先指定席位或全员':'同步到队伍的领取设置'})));
       }
-      if (V.flat(n).includes('neows_bones')) {
+      if (activeVersion() && (n.take || pick && n.scope!=='cover' && (n.mode==='bonus'||S.tree.alternatives?.length))) {
+        items.push(h('label',{class:'receive'},h('input',{type:'checkbox',checked:n.take,
+          onchange:e=>{if(e.target.checked)n.take=true;else delete n.take;changed();}}),
+          '要求本方案实际领取',h('small',{text:'在队伍中配置备选方案'})));
+      }
+      if (!activeVersion() && V.flat(n).includes('neows_bones')) {
         note('涅奥骨骰可查出现。实际领取、两件遗物与附带诅咒需要新版引擎。','reserved-note');
       }
       if (canDrill(n)) {
@@ -308,10 +336,10 @@ const SpireEditor=(()=>{
     if (['eventstatic','event'].includes(n.kind) && activeVersion()) {
       const targets=Object.keys(V.actions).filter(x=>V.flat(n).includes(x.split('.')[0]));
       if (n.act===1) for (const source of targets) {
-        items.push(h('button',{class:'text more-outcome',text:'＋ '+V.actions[source].label+' · 仅加分',
+        items.push(h('button',{class:'text more-outcome',text:'＋ '+V.actions[source].label+(V.actions[source].stream==='stateful'?' · 仅加分':' · 查结果'),
           onclick:()=>add('outcome',1,source)}));
       }
-      note('按总层数核对进房门槛。事件之间的相对顺序与指定楼层暂未开放。','reserved-note');
+      note('顺位只表示候选队列中的先后。按总层数核对进房门槛，实际问号房可能跳过前序事件。');
     }
     return items;
   }
@@ -339,7 +367,7 @@ const SpireEditor=(()=>{
     const n=leaf(kind,'',{act:KINDS[kind].act?act:1});
     if (KINDS[kind].market) n.to=KINDS[kind].max();
     if (['card','potion','gold'].includes(kind)) n.to=3;
-    if (kind==='outcome') {n.source=source||'WhisperingHollow.GOLD';n.mode='bonus';}
+    if (kind==='outcome') {n.source=source||'WhisperingHollow.GOLD';if(V.effects.stateful(n)) n.mode='bonus';}
     const list=choices(n,false);
     n.value=kind==='opening' && list.includes('silken_tress')?'silken_tress':list[0]||'';
     if (!n.value) return toast('当前队伍或版本没有该项数据。',true);
@@ -385,7 +413,7 @@ const SpireEditor=(()=>{
     const err=problems.get(n)||problems.get(n.drill);
     const sub=V.flat(n).map(name);
     const label=n.values?valueSummary(n):sub[0]||'选择目标';
-    const parts=[...path,whoText(n,bound),short[n.kind],rangeText(n)];
+    const parts=[...path,whoText(n,bound),short[n.kind],n.order?'':rangeText(n)];
     if (n.max_price) parts.push('≤ '+n.max_price+' 金');
     if (n.on_sale) parts.push('打折');
     const hint=n.kind==='eventstatic'||n.kind==='event'?eventHint(n,S.party.players.length,cat.data.event_rules,
@@ -393,7 +421,8 @@ const SpireEditor=(()=>{
     return h('div',{class:'time-card'+(editing?' editing':'')+(err?' invalid':''),dataset:{kind:n.kind}},
       h('div',{class:'time-card-head'},h('button',{class:'card-open','aria-expanded':String(editing),onclick:()=>setActive(n)},
         h('span',{class:'card-text'},h('small',{text:parts.filter(Boolean).join(' · ')}),
-          h('strong',{text:label}),n.drill?h('small',{text:'↳ '+valueSummary(n.drill)}):null),
+          h('strong',{text:label}),n.drill?h('small',{text:'↳ '+valueSummary(n.drill)}):null,
+          SpireDrill.summary(n)?h('small',{text:'↳ '+SpireDrill.summary(n)}):null),
         h('span',{class:'mode-text'+(bonus || n.mode==='bonus'?' bonus':''),
           text:bonus?'整组 +'+bonus:n.mode==='bonus'?'加分 +'+(n.weight||1):'必选'}),
         tag(V.evidence(n)),h('span',{class:'arrow','aria-hidden':'true',text:editing?'⌃':'⌄'})),
@@ -416,7 +445,7 @@ const SpireEditor=(()=>{
         items.some(x=>problems.has(x.n)||problems.has(x.n.drill))?h('b',{class:'alert-mark',text:'!'}):null),
       h('div',{class:'stage-content'},items.map(card),
         h('div',{class:'add-row'},chips),
-        h('div',{class:'reserved'},tag('reserved'),h('span',{text:reserved[i]}))));
+        activeVersion() && [0,2,3].includes(i)?null:h('div',{class:'reserved'},tag('reserved'),h('span',{text:reserved[i]}))));
     section.addEventListener('toggle',()=>{
       if (!section.isConnected || section.open===openSteps.has(i)) return;
       if (section.open) {
@@ -438,7 +467,7 @@ const SpireEditor=(()=>{
     const p=S.party;
     const picks=p.picks.filter(Boolean).length;
     const shortHero={Ironclad:'铁甲',Silent:'静默',Defect:'故障',Regent:'储君',Necrobinder:'亡灵',Fool:'愚者'};
-    const suffix=' · A'+p.ascension+(picks?' · 已领 '+picks+' 席':'');
+    const suffix=' · A'+p.ascension+(S.tree.alternatives?.length?' · '+(S.tree.alternatives.length+1)+' 套方案':picks?' · 已领 '+picks+' 席':'');
     $('#teamLine').textContent=p.players.map(id=>small.matches?shortHero[id]||name(id):name(id)).join(' / ')+suffix;
     $('#teamLine').title=p.players.map(id=>name(id)).join(' / ')+suffix+' · '+unlockLabel(p);
     $('#nodeCount').textContent=list.length+' 张卡'+(S.plan?.bonuses.length?' · '+S.plan.bonuses.length+' 项加分':'');
@@ -473,8 +502,24 @@ const SpireEditor=(()=>{
     const estimate=S.run && S.plan && sameQuery(S.run)?S.run.session.estimated:0;
     const level=estimate?clamp(Math.ceil(Math.log10(estimate+1)),1,8):0;
     const status=estimate?'约 1 / '+wan(estimate):'搜索后估算';
-    if (box.dataset.label===status) return;
-    box.dataset.label=status;
+    const hints=estimate?S.run.session.bottlenecks||[]:[];
+    const token=JSON.stringify([status,hints,S.run?.taskId]);
+    if (box.dataset.label===token) return;
+    box.dataset.label=token;
+    const rows=hints.flatMap(({path,without})=>{
+      const n=path.split('.').slice(1).reduce((node,k)=>node?.children?.[+k-1],S.tree);
+      if(!n||n.children||n.mode==='bonus'||!KINDS[n.kind]||without>=estimate)return [];
+      const desc=[short[n.kind],valueSummary(n),SpireDrill.summary(n)].filter(Boolean).join(' · ');
+      const tip=V.values(n).all.length>1?'将部分必选目标改为任一':n.order?'放宽事件顺序':
+        n.deep?'减少下钻目标或改为加分':KINDS[n.kind].max(n,S.party)>n.to-n.from+1?'扩大位置范围':'移到全部满足组后改为加分';
+      return [{desc,tip,without,factor:estimate/without}];
+    });
+    $('#relax').hidden=!rows.length;
+    if(rows.length) {
+      $('#relaxFactor').textContent='约 ×'+rows[0].factor.toLocaleString('zh-CN',{maximumFractionDigits:1});
+      $('#relaxItems').replaceChildren(...rows.map(row=>h('div',{},h('b',{text:row.desc}),
+        h('small',{text:'移除后约 '+wan(row.without)+' 颗 · 可尝试'+row.tip}))));
+    }
     box.replaceChildren(h('span',{class:'meter','aria-hidden':'true'},
       Array.from({length:8},(_,i)=>h('i',{class:i<level?'on':''}))),h('small',{text:status}));
     box.title='所需种子数按必选条件粗估，实际结果受条件相关性影响。';
@@ -483,6 +528,20 @@ const SpireEditor=(()=>{
   function rerank(run) {
     if (!S.plan || run.busy || run.detached || run.status==='running' ||
         !match(run.query.party,partyBody()) || !match(run.tree,S.plan.filter)) return false;
+    if (useSpec(run) || useSpec(S.plan)) {
+      // With multiple scenarios, changing weights may change the winning
+      // scenario. A local rerank is sound only with identical single-scene checks.
+      const flatten=spec=>JSON.stringify(spec,(key,val)=>key==='weight'?undefined:val);
+      if (S.plan.spec.scenarios.length>1 || flatten(run.spec)!==flatten(S.plan.spec)) return false;
+      for (const row of run.results) {
+        for (const r of [row,expanded.get(row)]) {
+          if (!r?.scenario) continue;
+          r.score=V.score(S.plan.bonuses,r,seatMatch).score;
+          if(r.explain) r.explain.score=r.score;
+        }
+      }
+    }
+    run.advanced=S.plan.advanced;
     run.spec=clone(S.plan.spec);
     run.bonuses=clone(S.plan.bonuses);
     run.bonusOnly=S.plan.bonusOnly;
@@ -528,6 +587,8 @@ const SpireEditor=(()=>{
       }
     });
     small.addEventListener('change',()=>{
+      // Shrinking a result/inspection page must not reopen a stale editor.
+      if (small.matches && !$('#mobileCard').open && !document.activeElement?.closest('.time-card.editing')) active=null;
       if (small.matches && view==='timeline') revealStep(active?stepsFor(active):focusStep);
       if (S.tree) render();
     });

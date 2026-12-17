@@ -43,7 +43,18 @@ const SpireRoute = (() => {
 
   // Read the evaluator's actual witnesses. Do not promote an excluded term
   // or a personal match on an unrelated seat to a route instruction.
-  function witnesses(tree, run, {evaluateSafe,seatMatch}) {
+  function witnesses(tree, run, {evaluateSafe,seatMatch,verified},bonusPath) {
+    if (verified && run.explain?.classic) {
+      const {classic,bonusHits,alternatives}=run.explain;
+      const hits=[],exclusions=[];
+      for (const {path,seat,excluded,rule:n} of classic) {
+        if (bonusHits.find(p=>path===p||path.startsWith(p+'.'))!==bonusPath) continue;
+        const i=seat==null?-1:seat-1;
+        if (excluded) exclusions.push({node:n,boundSeat:i<0?undefined:i});
+        else hits.push({n,i,pos:seatMatch(n,run,Math.max(0,i))});
+      }
+      return {hits,exclusions,alternatives,ok:run.matched!==false};
+    }
     const result = evaluateSafe(tree,run);
     const hits = [], exclusions = [];
     let alternatives = false;
@@ -87,7 +98,10 @@ const SpireRoute = (() => {
 
   function plan(run, party, tree, tools, bonuses=[], bonusOnly=false) {
     const {name,openingName,runRules,runEvents,versionText,unlockLabel,tier,describeFilter} = tools;
-    const {hits,exclusions,alternatives,ok} = bonusOnly?{hits:[],exclusions:[],ok:true}:witnesses(tree,run,tools);
+    const predicted=bonusOnly?{hits:[],exclusions:[],ok:true}:witnesses(tree,run,tools);
+    const ok=run.matched??(run.explain?true:predicted.ok);
+    const {hits,exclusions,alternatives}=ok?predicted:{hits:[],exclusions:[]};
+    const proofs=tools.proofs||[], required=proofs.filter(p=>!p.optional);
     const grouped = [], seen = new Set(), checks=new Set();
     const heading = run.seed + ' · ' + versionText(run.version);
     const lobby = party.players.map((id,i)=>seat(i) + ' ' + name(id)).join(' / ') +
@@ -102,6 +116,7 @@ const SpireRoute = (() => {
     }
     const setup = section('开局前核对');
     setup(0,'建房','按上方席位顺序进房。其余内容按全解锁、全地图已发现计算。');
+    if(tools.sceneCount>1 && run.scenario) setup(0,'领取方案','使用第 '+run.scenario+' 套方案，本次加分 '+run.score+'。');
     if (ok) checks.add('全队核对版本、席位顺序、进阶和卡牌解锁进度');
     if (bonusOnly) setup(1,'加分','本次没有必选条件。下方仅列出已确认的加分项和本局概况。');
     if (!ok) setup(1,'注意',tree ? '这颗种子未满足整组条件，只列出本局概况。' : '未提供原筛选条件，只列出本局概况。');
@@ -132,6 +147,7 @@ const SpireRoute = (() => {
           '当前仅预览。实际领取会改变奖励和遗物袋顺序，请改为指定领取后再核对。');
       }
     });
+    for (const p of required.filter(p=>!p.act)) opening(10,p.tag,p.body,p.note);
     if (noPick.length) opening(100,'未指定',noPick.join('、') + ' 按未消耗开局奖励次数计算。若领取扭蛋、卷轴等影响奖励的选项，请先指定领取再核对。');
 
     const bagTargets = hits.filter(({n})=>n.kind==='relic');
@@ -159,6 +175,11 @@ const SpireRoute = (() => {
           '问号房开的商店也计入。进店前留足金币，避免额外消耗遗物袋。按单件估算，未指定领取时按 99 金起算。未计其他收支、遗物额外效果、额外折扣和补货。');
       }
       const wantedEvents = new Map();
+      for(const p of required.filter(p=>p.act===a+1)) {
+        add(p.events.length?300:1,p.tag,p.body,p.note);
+        for(const id of p.events) wantedEvents.set(id,true);
+        if(p.note && !p.events.length) checks.add(p.tag+' · '+p.note);
+      }
       for (const {n,i,pos} of nodes) {
         const id = n.value, obj = title(name(id)), p = run.players[i];
         if (fights.has(n.kind)) {
@@ -215,8 +236,10 @@ const SpireRoute = (() => {
     }
     if (ok && bonuses.length) {
       const extra=section('可选加分 · 不影响必选结果');
+      for(const p of proofs.filter(p=>p.optional)) extra(0,'+'+p.optional.weight+' · '+p.tag,p.body,p.note);
       for (const bonus of bonuses) {
-        const maybe=witnesses(bonus.rule,run,tools);
+        if(!bonus.rule && !tools.verified) continue;
+        const maybe=witnesses(bonus.rule,run,tools,bonus.path);
         if (!maybe.ok) continue;
         const notes=new Set();
         for (const {n,i,pos} of maybe.hits) {
@@ -227,7 +250,10 @@ const SpireRoute = (() => {
           } else if (i>=0) notes.add(seat(i)+' '+name(n.value)+(pos && (fights.has(n.kind)||markets[n.kind])?
             '（第 '+pos+(fights.has(n.kind)?' 场':' 栏')+'）':''));
         }
-        extra(0,'+'+bonus.weight,describeFilter(bonus.rule,false,party),[...notes].join('。'));
+        const label=tools.verified && run.explain?.classic ?
+          [...maybe.hits.map(x=>describeFilter(x.n,false,party)),...maybe.exclusions.map(x=>'排除 '+describeFilter(x.node,false,party))].join('，')
+          : bonus.rule && describeFilter(bonus.rule,false,party);
+        if(label) extra(0,'+'+bonus.weight,label,[...notes].join('。'));
       }
     }
     for (const group of grouped) group.items.sort((l,r)=>l.order-r.order);

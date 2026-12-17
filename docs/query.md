@@ -6,6 +6,8 @@
 
 ## 版本选择
 
+本文介绍 `party` 与 `filter` 的兼容接口。v0.115.0 的开局结果、先古三选一与事件分支可通过同一接口的 [spec 字段](phase-b.md)查询。
+
 使用 `GET /api/catalog?version=0.113.1` 读取对应数据。返回值包括 `version`、`branch`、`build`、支持的 `versions`、服务所在电脑的 `detected` 信息及 `data`。未传参数时，桌面版优先匹配本机安装，否则显示主线。服务版使用管理员配置的默认规则，初始为 v0.115.0 公开 Beta。显式请求未知版本返回 400。
 
 用 `detailed_rewards` 判断能否查询扭蛋内容、具体药水和金币。首店能力取决于 `data.merchant`，其中 `types` 为角色卡牌类型，`solo` 和 `multi` 为单人及多人的无色卡池，`excluded` 是不会在前两栏出现的遗物。药水池按角色和稀有度列在 `data.roster[角色名].potions`。目录中的短名称在 `names`，请求使用 ID。
@@ -38,7 +40,7 @@ v0.113.1 和 v0.115.0 接受 `party.shop_after`，表示第一幕首家普通商
 
 - `offer` 为开局三个选项，`pick` 为指定领取的选项。`bags` 为初始个人遗物袋，`Shop` 已按商店第三栏的访问顺序排列。
 - `fights` 依次给出前三场连续普通战的三张 `cards` 和布尔值 `potion`。两个 Beta 版本还有 `gold`、有掉落时的 `potion_id` 以及转经轮触发时的第二组 `extra_cards`。两组各自去重，组间可以重复。
-- 两个 Beta 版本的 `capsule` 预览开局扭蛋内的遗物。无扭蛋时为空数组。只有在 `picks` 中指定领取 `large_capsule` 或 `small_capsule` 才计入开启后的效果。
+- 两个 Beta 版本的 `capsule` 预览开局扭蛋内的遗物。无扭蛋时为空数组。在 `picks` 中指定领取 `large_capsule` 或 `small_capsule` 才计入开启后的效果。v0.115.0 还支持领取 `neows_bones` 后计入其开出的扭蛋效果。
 - 两个 Beta 版本的 `merchant` 给出进店时机 `after`、删牌费 `removal` 和按栏位排列的 `cards`、`relics`、`potions`。每项为 `{"id":"TrueGrit","cost":25,"sale":true}` 这样的对象，价格已包含店内打折。
 
 ## 批量筛选

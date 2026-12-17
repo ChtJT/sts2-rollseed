@@ -7,7 +7,9 @@
 <link rel="icon" href="data:,"><link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="editor.css">
 <script src="history.js" defer></script>
+<script src="effects.js" defer></script>
 <script src="spec.js" defer></script>
+<script src="drill.js" defer></script>
 <script src="editor.js" defer></script>
 <script src="search.js" defer></script>
 <script src="route.js" defer></script>
@@ -38,7 +40,7 @@
 <p>按各席位实际解锁的卡牌组数设置。只影响普通战和首店角色卡池，其余内容仍按全解锁计算。</p>
 <div id="cardGroups"></div></details>
 <details id="picks"><summary>指定开局领取 <span id="picksText">可选</span></summary><div id="choices"></div>
-<p>指定领取后，会要求对应席位出现该遗物，并计算领取后的战斗奖励。涅奥骨骰仅支持查询出现。</p>
+<p>指定领取后，会要求对应席位出现该遗物，并计算领取后的战斗奖励。0.115.0 可实领骨骰并对比最多四套领取方案。</p>
 <p id="capsuleNote" class="warn" hidden>此版本尚未模拟扭蛋开出的额外遗物效果，领取后的卡牌或药水可能有偏差。</p></details>
 <details id="merchantTiming" hidden><summary>第一家商店 <span id="merchantText"></span></summary>
 <label class="pick"><span>进店前普通战</span><select id="shopAfter">
@@ -50,6 +52,8 @@
 <button id="timelineView" aria-pressed="true">时间轴</button><button id="logicView" aria-pressed="false">逻辑视图</button>
 </div></div>
 <div class="condition-stats"><small id="nodeCount"></small><div id="difficulty"></div><button id="reset" class="text">重置</button></div>
+<details id="relax" hidden><summary>哪些条件最影响扫描量 <small id="relaxFactor"></small></summary><div id="relaxItems"></div>
+<p>按每次只移除一张必选卡粗估，未改动条件。多个结果受同一随机序列影响时，实际差距可能更小或更大。</p></details>
 <div id="specError" role="alert" hidden></div>
 <div id="tree"></div>
 </article>

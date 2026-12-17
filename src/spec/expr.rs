@@ -95,6 +95,18 @@ pub(super) struct Evidence {
     pub gated: Vec<Value>,
     pub witnesses: Vec<Value>,
     pub seats: BTreeMap<String, BTreeSet<usize>>,
+    pub classic: Vec<Value>,
+    pub alternatives: bool,
+}
+
+impl Evidence {
+    fn record(&mut self, path: &str, seat: Option<usize>, v: &Rule, excluded: bool) {
+        self.classic.push(json!({
+            "path":path,"seat":seat.map(|i| i+1),"excluded":excluded,
+            "rule":{"kind":v.kind,"value":v.value,"act":v.act,"from":v.from,"to":v.to,
+                "tier":v.tier,"on_sale":v.on_sale,"max_price":v.max_price,"who":seat.map_or(0,|i| i+1)}
+        }));
+    }
 }
 
 fn seats(r: &Run<'_>, mask: u8) -> impl Iterator<Item = usize> {
@@ -140,6 +152,25 @@ fn cover(parts: &[Expr], r: &Run<'_>, distinct: bool) -> Truth {
         (yes, possible) = (sure, maybe);
     }
     if yes != 0 { Truth::Yes } else { Truth::Unknown }
+}
+
+// Reconstruct one assignment only when explaining a match. With a maximum
+// of four seats an ordered walk is cheap and handles non-greedy matchings.
+fn assign(parts: &[Expr], r: &Run<'_>, used: u8, out: &mut Vec<usize>) -> bool {
+    let Some((first, rest)) = parts.split_first() else {
+        return true;
+    };
+    for i in seats(r, 0) {
+        if used & (1 << i) != 0 || first.eval(r, Some(i)) != Truth::Yes {
+            continue;
+        }
+        out.push(i);
+        if assign(rest, r, used | (1 << i), out) {
+            return true;
+        }
+        out.pop();
+    }
+    false
 }
 
 impl Expr {
@@ -244,6 +275,7 @@ impl Expr {
         }
         match &self.form {
             Form::Any(parts) | Form::All(parts) => {
+                ev.alternatives |= matches!(self.form, Form::Any(_));
                 for item in parts {
                     item.trace(r, seat, ev);
                 }
@@ -258,7 +290,22 @@ impl Expr {
                     }
                 }
             }
-            Form::Cover { parts, .. } => {
+            Form::Cover {
+                parts,
+                distinct: true,
+            } => {
+                let mut assigned = Vec::with_capacity(parts.len());
+                let found = assign(parts, r, 0, &mut assigned);
+                debug_assert!(found);
+                for (part, i) in parts.iter().zip(assigned) {
+                    ev.seats.entry(part.path.clone()).or_default().insert(i + 1);
+                    part.trace(r, Some(i), ev);
+                }
+            }
+            Form::Cover {
+                parts,
+                distinct: false,
+            } => {
                 for part in parts {
                     for i in seats(r, 0) {
                         if part.eval(r, Some(i)) == Truth::Yes {
@@ -278,8 +325,21 @@ impl Expr {
                         }
                         c.requires(r, seat)
                     }
-                    Form::Classic(v) if v.kind == Kind::EventStatic => {
-                        drill::event_requirements(r, &v.value)
+                    Form::Classic(v) => {
+                        ev.record(&self.path, seat, v, false);
+                        if v.kind == Kind::EventStatic {
+                            drill::event_requirements(r, &v.value)
+                        } else {
+                            vec![]
+                        }
+                    }
+                    Form::Not(expr) => {
+                        match &expr.form {
+                            Form::Classic(v) => ev.record(&self.path, seat, v, true),
+                            Form::Not(inner) => inner.trace(r, seat, ev),
+                            _ => {}
+                        }
+                        vec![]
                     }
                     _ => vec![],
                 };

@@ -10,12 +10,8 @@ const SpireSpec = (() => {
   };
   const groups = ['all','any','not','players'];
   const personal = new Set(['opening','capsule','card','potion','gold','shopcard','shoprelic','shoppotion','shop','relic','outcome']);
-  const actions = {
-    'WhisperingHollow.GOLD':{pool:'potion',label:'低语空谷 · GOLD 药水'},
-    'BrainLeech.SHARE_KNOWLEDGE':{pool:'card',label:'脑蛭 · SHARE_KNOWLEDGE 选牌'},
-    'BrainLeech.RIP':{pool:'card',label:'脑蛭 · RIP 选牌'},
-    'UnrestSite.KILL':{pool:'capsule',label:'无休之处 · KILL 遗物'}
-  };
+  const E=typeof module!=='undefined' && module.exports?require('./effects.js'):SpireEffects;
+  const actions=E.actions;
   const buckets=['all','any','none'];
   const group=(kind,children,min=1)=>({kind,children,min});
   const object=x=>!!x && typeof x==='object' && !Array.isArray(x);
@@ -24,7 +20,7 @@ const SpireSpec = (() => {
   const need=(ok,msg='条件格式不正确，请检查分享码。')=>{ if (!ok) throw new Error(msg); };
   const fields=(x,list)=>need(object(x) && Object.keys(x).every(k=>list.includes(k)),
     '存在无法识别的选项，需要新版引擎。');
-  const evidence=n=>n.kind==='outcome'?'stateful':n.kind==='eventstatic'?'gated':'exact';
+  const evidence=E.evidence;
   const values=n=>n.values || {all:n.value?[n.value]:[],any:[],none:[]};
   const flat=n=>buckets.flatMap(k=>values(n)[k]);
   function selection(n,bucket,value,remove=false) {
@@ -38,7 +34,7 @@ const SpireSpec = (() => {
   }
   function encodeSeat(n) {
     if (n.scope==='atLeast') return {mode:n.scope,k:n.min};
-    if (n.scope==='cover' || n.scope==='same') return {mode:n.scope};
+    if (n.scope==='cover' || n.scope==='same') return {mode:n.scope,...(n.scope==='cover' && n.distinct?{distinct:true}:{})};
     if (n.who>0) return {mode:'seat',list:[n.who]};
     return {mode:n.who===-1?'all':'any'};
   }
@@ -56,13 +52,18 @@ const SpireSpec = (() => {
     if (n.kind==='event' || n.kind==='eventstatic') a.position.basis=n.kind==='event'?'raw':'effective';
     if (n.kind==='relic') a.tier=n.tier;
     if (n.max_price || n.on_sale) a.slots.price={...(n.max_price?{max:n.max_price}:{}),...(n.on_sale?{sale:true}:{})};
-    if (n.kind==='outcome') [a.event,a.branch]=(n.source||'').split('.');
+    if (n.kind==='outcome') {
+      [a.event,a.branch]=(n.source||'').split('.');
+      if(n.sources) a.sources=n.sources.slice();
+      if(n.colorless!=null) a.colorless=n.colorless;
+    }
+    if(n.take) a.take=true;
     if (n.drill) a.children=[encodeNode(n.drill)];
-    return a;
+    return E.encode(n,a);
   }
   function capture(tree,party) {
     const {picks,...team}=party;
-    return {schema:2,party:JSON.parse(JSON.stringify(team)),scenarios:[{picks:[...(picks||team.players.map(()=>''))]}],
+    return {schema:2,party:JSON.parse(JSON.stringify(team)),scenarios:[picks||team.players.map(()=>''),...(tree.alternatives||[])].map(arr=>({picks:[...arr]})),
       root:encodeNode(tree),rank:{by:'bonus',tiebreak:'seed'}};
   }
 
@@ -76,11 +77,16 @@ const SpireSpec = (() => {
     const size=p.players.length;
     if (Object.hasOwn(p,'shop_after')) need(count(p.shop_after,0,3));
     if (Object.hasOwn(p,'card_unlocks')) need(Array.isArray(p.card_unlocks) && p.card_unlocks.length===size && p.card_unlocks.every(n=>count(n,0,3)));
-    need(Array.isArray(spec.scenarios) && spec.scenarios.length===1,'多套领取方案需要新版引擎。');
-    fields(spec.scenarios[0],['picks']);
-    const picks=spec.scenarios[0].picks;
-    need(Array.isArray(picks) && picks.length===size && picks.every(x=>x===''||id(x)));
-    need(!picks.includes('neows_bones'),'骨骰可以筛选出现，领取后推算需要新版引擎。');
+    const beta=p.version==='0.115.0';
+    need(Array.isArray(spec.scenarios) && count(spec.scenarios.length,1,beta?4:1),'此版本不支持该数量的领取方案。');
+    const scenes=spec.scenarios.map(s=>{
+      fields(s,['picks']);
+      need(Array.isArray(s.picks) && s.picks.length===size && s.picks.every(x=>x===''||id(x)));
+      need(beta||!s.picks.includes('neows_bones'),'骨骰领取仅支持 0.115.0。');
+      return s.picks.slice();
+    });
+    need(new Set(scenes.map(p=>p.join('/'))).size===scenes.length,'各套领取方案不能完全相同。');
+    const [picks,...alternatives]=scenes;
     fields(spec.rank,['by','tiebreak']);
     need(spec.rank.by==='bonus' && spec.rank.tiebreak==='seed');
     let nodes=0,items=0;
@@ -101,7 +107,14 @@ const SpireSpec = (() => {
         } else need(!Object.hasOwn(x,'seats'));
         return {...group(seats?'players':x.op,x.children.map(c=>decode(c,depth+1,bound||seats)),seats?x.seats.k??1:1),...base};
       }
-      fields(x,['card','kind','who','act','mode','weight','slots','position','evidence','tier','event','branch','children']);
+      const raw=x;
+      const {x:baseCard,deep,order}=E.unpack(x,p.version,(n,v)=>{
+        nodes+=n;items+=v;
+        need(nodes<=100 && items<=100 && depth+(x.slots?.value?.all?.[0]==='neows_bones'?2:n)<=10,
+          '下钻后条件最多 100 项、10 层。');
+      });
+      x=baseCard;
+      fields(x,['card','kind','who','act','mode','weight','slots','position','evidence','tier','event','branch','children','sources','colorless','take']);
       const kind=x.kind;
       need(typeof kind==='string');
       need(Object.hasOwn(cards,kind) && x.card===cards[kind] && count(x.act,1,3),'该下钻条件需要新版引擎。');
@@ -109,14 +122,22 @@ const SpireSpec = (() => {
         '这个条件只能按开局或第一幕计算。');
       need(x.evidence===evidence(x),'证据等级与当前条件不一致。');
       if (kind==='outcome') {
-        need(mode==='bonus' && p.version==='0.115.0' && id(x.event) && id(x.branch) && Object.hasOwn(actions,x.event+'.'+x.branch),
+        need((mode==='bonus' || !E.stateful(x)) && beta && id(x.event) && id(x.branch) && Object.hasOwn(actions,x.event+'.'+x.branch),
           '依赖路线状态的事件结果只可作为加分项。');
       } else need(!Object.hasOwn(x,'branch') && !Object.hasOwn(x,'event'));
+      if ('sources' in x || 'colorless' in x) {
+        const b=actions[x.event+'.'+x.branch];
+        need(kind==='outcome' && b?.stream==='E' && b.slot==='cards' && x.event!=='TrashHeap');
+        if('sources' in x) need(Array.isArray(x.sources) && x.sources.length===b.count &&
+          x.sources.every(k=>id(k)||k==='STRIKE_*'||k==='DEFEND_*'),'变牌按顺序选择每张原牌。');
+        if('colorless' in x) need(count(x.colorless,0,5));
+      }
       const w=x.who;
       fields(w,['mode','list','k','distinct']);
       need(['any','all','seat','atLeast','same','cover'].includes(w.mode) &&
-        (!bound && personal.has(kind) || w.mode==='any') && (!Object.hasOwn(w,'distinct') || w.distinct===false),
-        '跨人互补且要求不同玩家时需要新版引擎。');
+        (!bound && (personal.has(kind)||deep) || w.mode==='any') &&
+        (!Object.hasOwn(w,'distinct') || w.distinct===false || beta && w.mode==='cover' && w.distinct===true) &&
+        (!(deep||kind==='outcome') || w.mode!=='cover'),'此条件无法使用当前席位范围。');
       if (w.mode==='seat') need(Array.isArray(w.list) && w.list.length===1 && count(w.list[0],1,size));
       else need(!Object.hasOwn(w,'list'));
       if (w.mode==='atLeast') need(count(w.k,1,size));
@@ -143,8 +164,22 @@ const SpireSpec = (() => {
         '每张卡至少选一个目标，不能把同一目标放在多个选项中。目标总数最多 100。');
       const node={kind,value:picked[0],act:x.act,tier:x.tier||'Common',from,to,...base,
         who:w.mode==='all'?-1:w.mode==='seat'?w.list[0]:0};
-      if (kind==='outcome') node.source=x.event+'.'+x.branch;
+      if ('take' in x) {
+        need(beta && x.take===true && kind==='opening' && picked.length===1 && slot.all.length===1 &&
+          w.mode!=='cover' && scenes.some(s=>s.includes(node.value)),'请在至少一套方案中指定领取该开局遗物。');
+        node.take=true;
+      }
+      if (kind==='outcome') {
+        node.source=x.event+'.'+x.branch;
+        if(x.sources) node.sources=x.sources.slice();
+        if(x.colorless!=null) node.colorless=x.colorless;
+      }
       if (w.mode==='atLeast') node.min=w.k;
+      if (w.distinct) {
+        need(slot.all.length<=size && !slot.any.length && !slot.none.length && !x.children,
+          '跨人互补指定不同玩家时，只能选择不超过队伍人数的必选目标。');
+        node.distinct=true;
+      }
       if (['atLeast','cover','same'].includes(w.mode)) node.scope=w.mode;
       if (slot.all.length!==1 || picked.length!==1) node.values={all:slot.all.slice(),any:slot.any.slice(),none:slot.none.slice()};
       if (Object.hasOwn(x.slots,'price')) {
@@ -160,10 +195,14 @@ const SpireSpec = (() => {
         node.drill=decode(x.children[0],depth+1,true);
         need(node.drill.kind==='capsule' && !node.drill.mode,'扭蛋子项须跟随开局卡的席位与必选设置。');
       }
+      if (deep) node.deep=deep;
+      if (order) node.order=order;
+      if (deep||order) need(E.same(encodeNode(node),raw),'条件含有无法保留的参数，请核对下钻内容。');
       return node;
     }
     const root=decode(spec.root);
     const tree=groups.includes(root.kind)?root:group('all',[root]);
+    if (alternatives.length) tree.alternatives=alternatives;
     return {party:{...p,players:[...p.players],picks:[...picks]},tree};
   }
 
@@ -190,11 +229,12 @@ const SpireSpec = (() => {
     return list.length===1 ? list[0] : group('all',list);
   }
 
-  // Phase A sends only the compiled v1 predicate. Bonus candidates, including
-  // unknown outcomes, never affect traversal or the service cache key.
+  // The legacy projection is used for local previews and old TaskRecords.
+  // Only the server evaluates advanced conditions, including under NOT.
   function compile(spec,version) {
     const {tree,party}=restore(spec,version);
     const bonuses=[];
+    let advanced=spec.scenarios.length>1;
     function visit(n,bound=false,allowBonus=true,path='1') {
       const bonus=n.mode==='bonus';
       need(!bonus || allowBonus,'加分项请放在「全部满足」中，或将整个组合改为加分。');
@@ -204,8 +244,8 @@ const SpireSpec = (() => {
           allowBonus && !bonus && n.kind==='all',path+'.'+(i+1))).filter(Boolean);
         if (!parts.length) return null;
         rule=group(n.kind,parts,n.min);
-      } else if (n.kind==='outcome') {
-        need(bonus,'路线状态只能加分。');
+      } else if (n.kind==='outcome' || n.order || n.deep || n.distinct || n.take) {
+        advanced=true;
         rule=null;
       } else rule=buildCard(n,party.players.length,bound);
       if (bonus) {bonuses.push({path,weight:n.weight||1,node:n,rule});return null;}
@@ -223,7 +263,8 @@ const SpireSpec = (() => {
       if (n.children) n.children.forEach(c=>check(c,d+1));
     }
     check(filter);
-    return {filter,bonuses,bonusOnly:!must,tree,party};
+    const hasMust=n=>n.mode!=='bonus' && (!n.children || n.children.some(hasMust));
+    return {filter,bonuses,advanced,bonusOnly:!hasMust(tree),tree,party};
   }
 
   const guaranteed=tree=>{
@@ -373,8 +414,10 @@ const SpireSpec = (() => {
   }
   function score(rules,row,match) {
     const out={score:0,bonusHits:[],unknown:[],misses:[]};
-    for (const bonus of rules) {
-      const ok=tri(bonus.rule,row,match);
+    for (const [i,bonus] of rules.entries()) {
+      const exact=(data,key,k)=>data[key]?.includes(k)?true:data.unknown?.includes(k)?null:false;
+      const ok=row.bonus?exact(row.bonus,'hits',i):row.explain?exact(row.explain,'bonusHits',bonus.path):
+        tri(bonus.rule,row,match);
       if (ok===true) {out.score+=bonus.weight;out.bonusHits.push(bonus);}
       else (ok===false?out.misses:out.unknown).push(bonus);
     }
@@ -422,6 +465,6 @@ const SpireSpec = (() => {
     compile(spec,version);
     return spec;
   }
-  return {actions,buckets,values,flat,evidence,selection,capture,restore,compile,conflict,tri,score,share,unshare};
+  return {effects:E,actions,buckets,values,flat,evidence,selection,capture,restore,compile,conflict,tri,score,share,unshare};
 })();
 if (typeof module!=='undefined' && module.exports) module.exports=SpireSpec;

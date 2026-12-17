@@ -88,7 +88,7 @@ const SpireHistory = (() => {
       return result;
     };
     const initial = await predict(party);
-    const picks = run.picks.map((c, i) => c !== 'neows_bones' && initial.players[i].offer.includes(c) ? c : '');
+    const picks = run.picks.map((c, i) => (c !== 'neows_bones'||party.version==='0.115.0') && initial.players[i].offer.includes(c) ? c : '');
     const selected = { ...party, picks };
     const predicted = run.fights.length && picks.some(Boolean) ? await predict(selected) : initial;
     const rows = [], skipped = [];

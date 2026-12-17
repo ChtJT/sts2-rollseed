@@ -173,6 +173,8 @@ pub(super) enum Check {
     Outcome {
         branch: &'static Branch,
         items: Set,
+        sources: Vec<Id>,
+        colorless: Option<u8>,
     },
 }
 fn new_leaf_source(parts: &[Part]) -> Option<&str> {
@@ -221,17 +223,22 @@ impl Check {
                 parts.iter().all(|v| v.matches(&out)).into()
             }
             Self::Ancient(spec) => seat.map_or(Truth::Unknown, |i| spec.eval(r, i)),
-            Self::Outcome { branch, items } => {
+            Self::Outcome {
+                branch,
+                items,
+                sources,
+                colorless,
+            } => {
                 if r.event_position(1, branch.event, true).is_none() {
                     return Truth::No;
                 }
                 let Some(actual) = seat
                     .and_then(|i| r.seat(i))
-                    .and_then(|ctx| ctx.event_outcome(branch))
+                    .and_then(|ctx| ctx.event_draw(branch, sources, *colorless, 0))
                 else {
                     return Truth::Unknown;
                 };
-                items.matches(&actual).into()
+                items.matches(&actual.items).into()
             }
         }
     }
@@ -303,10 +310,16 @@ impl Check {
                 json!({"kind":"eventorder","act":act,"basis":if *effective {"effective"} else {"raw"},
                     "rel":relation,"a":point(a),"b":b})
             }
-            Self::Outcome { branch, .. } => {
+            Self::Outcome {
+                branch,
+                sources,
+                colorless,
+                ..
+            } => {
+                let draw = r.seat(seat?)?.event_draw(branch, sources, *colorless, 0)?;
                 json!({"kind":"outcome","act":1,"event":branch.event,"branch":branch.branch,
                 "raw":r.event_position(1,branch.event,false),"effective":r.event_position(1,branch.event,true),
-                "items":r.seat(seat?)?.event_outcome(branch)?})
+                "items":draw.items, "transforms":draw.transforms, "shared":draw.shared, "colorless":colorless})
             }
         })
     }
@@ -316,10 +329,23 @@ impl Check {
                 let mut hints = event_requirements(r, branch.event);
                 hints.push(format!("进入 {}，选择 {}", branch.event, branch.branch));
                 if branch.event == "MorphicGrove" {
-                    hints.push("按有足够金币变两张基础牌的选项计算，实测为 500 金。".into());
+                    hints.push("共享抽签，按指定顺序变两张牌，会失去当前全部金币。".into());
                 }
                 if branch.stream == "E" && branch.items.is_empty() {
-                    hints.push("原牌须为基础打击或防御。".into());
+                    hints.push(
+                        "需在进房时持有所列原牌，且可以选中。原牌、顺序和牌池解锁会改变结果。"
+                            .into(),
+                    );
+                }
+                if branch.event == "TrashHeap" {
+                    hints.push(
+                        if branch.branch == "GRAB" {
+                            "同时获得 100 金。"
+                        } else {
+                            "失去 8 点生命。"
+                        }
+                        .into(),
+                    );
                 }
                 hints
             }

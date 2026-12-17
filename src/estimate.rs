@@ -5,7 +5,7 @@ use crate::catalog::{CURSES, PAIRS, Party, Pools, REGULAR, TIERS, positive_allow
 use crate::query::{Kind::*, Rule};
 
 // Upper bound that JSON clients can represent as an exact integer.
-const MAX_ESTIMATE: u64 = 9_007_199_254_740_991;
+pub(crate) const MAX_ESTIMATE: u64 = 9_007_199_254_740_991;
 
 pub fn expected_seeds(party: &Party, filter: &Rule) -> u64 {
     let picks: f64 = party
@@ -26,12 +26,12 @@ pub fn expected_seeds(party: &Party, filter: &Rule) -> u64 {
     (chance.recip().ceil() as u64).clamp(1, MAX_ESTIMATE)
 }
 
-struct Model<'a> {
-    party: &'a Party,
-    first: &'a str,
+pub(crate) struct Model<'a> {
+    pub party: &'a Party,
+    pub first: &'a str,
 }
 
-fn opening(id: &str, multi: bool) -> f64 {
+pub(crate) fn opening(id: &str, multi: bool) -> f64 {
     let curses = &CURSES[..if multi { 9 } else { 10 }];
     if CURSES.contains(&id) {
         return if curses.contains(&id) {
@@ -61,7 +61,7 @@ fn opening(id: &str, multi: bool) -> f64 {
         / curses.len() as f64
 }
 
-fn at_least(probabilities: impl Iterator<Item = f64>, min: usize) -> f64 {
+pub(crate) fn at_least(probabilities: impl Iterator<Item = f64>, min: usize) -> f64 {
     // Distribution for 0,1,...,min-1,at least min successes. Different
     // characters and unlock settings can have different probabilities.
     let mut dist = [0.0; crate::catalog::SIMULATED_SEATS + 1];
@@ -106,7 +106,7 @@ fn price_fraction(rule: &Rule, base: f64, spread: f64, sale: bool) -> f64 {
 }
 
 impl Model<'_> {
-    fn chance(&self, r: &Rule, bound: Option<usize>) -> f64 {
+    pub(crate) fn chance(&self, r: &Rule, bound: Option<usize>) -> f64 {
         let seats = 0..self.party.players.len();
         let unique = || {
             r.children

@@ -62,7 +62,7 @@ const KINDS = {
   ancient: { label: '先古之民', act: true, max: () => 1 },
   eventstatic: { label: '事件候选', act: true, max: candidateMax, unit: '位' },
   event: { label: '原始事件队列（高级）', act: true, max: r => eventMax(r.act), unit: '位' },
-  outcome: { label: '事件结果（仅加分）', personal: true, max: () => 1 },
+  outcome: { label: '事件分支结果', personal: true, max: () => 1 },
   elite: { label: '精英战', act: true, max: r => limit('elite', r.act, null) ?? 15, unit: '场' },
   enemy: { label: '普通战', act: true, max: (r, p) => limit('enemy', r.act, p) ?? (p.players.length > 1 ? [14, 13, 12] : [15, 14, 13])[r.act - 1], unit: '场' },
   chest: { label: '宝箱遗物', act: true, max: () => 1 }
@@ -98,13 +98,16 @@ const group = (kind, children, min = 1) => ({ kind, children, min });
 const defaultTree = () => group('all', [leaf('opening', 'silken_tress', { who: -1 })]);
 
 /* ───────── 名称与数据 ───────── */
+let aliases=Object.create(null);
 function name(id) {
   if (id == null || id === '') return '—';
   if (id === 'yes') return '掉落药水';
   if (id === 'no') return '不掉药水';
-  const base = String(id).split('.')[0];
+  const code=String(id);
+  if(code.endsWith('+')) return name(code.slice(0,-1))+'+';
+  const base = code.split('.')[0];
   if (HEROES[base]) return cat?.names?.[base] || HEROES[base];
-  return cat?.names?.[base] || cat?.names?.[id] || base;
+  return cat?.names?.[base] || cat?.names?.[id] || aliases[base.replaceAll('_','').toUpperCase()] || base;
 }
 const seatName = (i, party = S.party) => `P${i + 1} ${name(party.players[i])}`;
 const multi = (p = S.party) => p.players.length > 1;
@@ -243,6 +246,12 @@ function choiceGroups(rule, bound) {
   if (rule.kind==='outcome') {
     const action=SpireSpec.actions[rule.source];
     if (!action || S.version!=='0.115.0') return [];
+    const branch=cat.effects?.branches?.find(v=>v.event+'.'+v.branch===rule.source);
+    if (branch?.items.length) return [{label:action.label,items:[...branch.items].sort(byName)}];
+    if (branch?.stream==='E' && rule.sources?.some(v=>!['STRIKE_*','DEFEND_*'].includes(v))) {
+      return [{label:'各来源牌池 · 按原牌所属池核对',items:[...cat.effects.choices.eventTargets].sort(byName)}];
+    }
+    if (!action.pool) return [];
     return choiceGroups({...rule,kind:action.pool},bound).filter(g=>g.label!=='是否掉落');
   }
   if (!kindSupported(rule.kind)) return [];
@@ -292,7 +301,7 @@ function choiceGroups(rule, bound) {
 const choices = (rule, bound) => choiceGroups(rule, bound).flatMap(g => g.items);
 // 该版本是否有这类条件的数据（任一幕有候选即可）。
 function kindAvailable(kind, rule, bound) {
-  if (kind==='outcome') return !bound && S.version==='0.115.0';
+  if (kind==='outcome') return !bound && SpireDrill.enabled();
   if (kind === 'eventstatic') return kindSupported(kind) && !!cat.data.event_rules;
   if (KINDS[kind].market) return !!cat.data.merchant;
   const acts = KINDS[kind].act ? [1, 2, 3] : [1];
@@ -306,7 +315,7 @@ function normalizeLeaf(r, bound) {
   if (r.kind !== 'shopcard') delete r.on_sale;
   if (!k.act) r.act = 1;
   if (!k.tier) r.tier = 'Common';
-  if (!k.personal || bound) { r.who = 0; delete r.scope; }
+  if (!k.personal && !r.deep || bound) { r.who = 0; delete r.scope; delete r.distinct; }
   r.who = clamp(r.who, -1, S.party.players.length);
   const max = k.max(r, S.party);
   if (max <= 1) { r.from = 1; r.to = 1; }
@@ -343,6 +352,8 @@ function issues(root) {
     const max = k.max(n, S.party);
     if (n.from < 1 || n.to > max || n.from > n.to) add(n, `位置范围应在 1–${max} 之间。`);
     const list = choices(n, bound);
+    const reason=SpireDrill.check(n);
+    if (reason) add(n,reason);
     const missing=SpireSpec.flat(n).find(v=>!list.includes(v));
     if (!SpireSpec.flat(n).length) add(n,'请选择至少一个目标。');
     if (missing && n.value!==missing) add(n,'「'+name(missing)+'」不在当前版本、席位或范围的候选中。');
@@ -375,7 +386,7 @@ function rangeText(r, party = S.party) {
   return span + ' ' + (k.unit || '位');
 }
 function whoText(r, bound, party = S.party) {
-  if (!KINDS[r.kind].personal) return '';
+  if (!KINDS[r.kind].personal && !r.deep) return '';
   if (bound) return '该玩家';
   if (r.scope==='atLeast') return '至少 '+r.min+' 人';
   if (r.scope==='cover') return '跨人互补';
@@ -617,14 +628,16 @@ function renderParty() {
   $('#unlocks').hidden = !cat.data.card_unlocks;
   $('#unlocksText').textContent = partial ? '已调整' : '全解锁';
   $('#cardGroups').replaceChildren(...(cat.data.card_unlocks ? unlockChooser(p, () => changed(true), true) : []));
-  const opts = openings().filter(x => x !== 'neows_bones').sort(byName);
+  const opts = openings().filter(x => x !== 'neows_bones'||SpireDrill.enabled()).sort(byName);
   $('#choices').replaceChildren(...p.players.map((_, i) => h('label', { class: 'pick' }, h('span', { text: seatName(i) }),
     h('select', { value: opts.includes(p.picks[i]) ? p.picks[i] : '', onchange: e => { p.picks[i] = e.target.value; changed(); } },
       h('option', { value: '', text: '不指定' }), opts.map(x => h('option', { value: x, text: openingName(x) }))))));
   p.picks = p.picks.map(x => opts.includes(x) ? x : '');
+  const extra=SpireDrill.scenarios(opts);
+  if(extra) $('#choices').append(extra);
   const chosen = p.picks.filter(Boolean).length;
   $('#capsuleNote').hidden = cat.detailed_rewards || !p.picks.some(pick => ['small_capsule', 'large_capsule'].includes(pick));
-  $('#picksText').textContent = chosen ? `已指定 ${chosen} 席` : '可选';
+  $('#picksText').textContent = S.tree.alternatives?.length?(S.tree.alternatives.length+1)+' 套方案':chosen ? `已指定 ${chosen} 席` : '可选';
   $('#merchantTiming').hidden = !cat.data.merchant;
   $('#shopAfter').value = String(p.shop_after ?? 1);
   $('#merchantText').textContent = p.shop_after === 0 ? '初始状态' : '普通战 ' + (p.shop_after ?? 1) + ' 场后';
@@ -636,6 +649,7 @@ function setSize(k) {
   p.players.length = k;
   setUnlocks(p, levels(p));
   p.picks = p.players.map((_, i) => p.picks[i] || '');
+  if(S.tree.alternatives) S.tree.alternatives=S.tree.alternatives.map(a=>p.players.map((_,i)=>a[i]||''));
   walk(S.tree, n => { if (n.kind === 'players' || n.scope==='atLeast') n.min = clamp(n.min, 1, k); if (n.who > k) n.who = 0; });
   changed(true);
 }
@@ -706,7 +720,7 @@ function renderLeaf(n, parent, bound) {
     const wasEvent = ['event','eventstatic'].includes(n.kind);
     if (patch.kind && patch.kind!==n.kind) {
       if (!(wasEvent && ['event','eventstatic'].includes(patch.kind))) delete n.values;
-      delete n.source;
+      delete n.source;delete n.take;delete n.distinct;delete n.sources;delete n.colorless;
       if (patch.kind==='outcome') {n.mode='bonus';n.source='WhisperingHollow.GOLD';}
     }
     Object.assign(n, patch);
@@ -723,18 +737,18 @@ function renderLeaf(n, parent, bound) {
   };
   const fields = [
     child ? h('b',{text:'扭蛋内的遗物'}) : h('select', { class: 'kind', 'aria-label': '条件类型', value: n.kind,
-      disabled:!!n.drill, title:n.drill?'请先移除扭蛋子项再更改类型':null, onchange: e => set({ kind: e.target.value }, true) },
+      disabled:!!(n.drill||n.deep||n.order), title:n.drill||n.deep||n.order?'请先移除下钻或相对顺序再更改类型':null, onchange: e => set({ kind: e.target.value }, true) },
       h('optgroup', { label: '个人条件' }, kinds.filter(x => KINDS[x].personal).map(kindOption)),
       bound ? null : h('optgroup', { label: '全队条件' }, kinds.filter(x => !KINDS[x].personal).map(kindOption))),
-    k.personal && !bound && seats > 1 ? SpireEditor.seatControl(n,set) : null,
+    (k.personal||n.deep) && !bound && seats > 1 ? SpireEditor.seatControl(n,set) : null,
     n.kind==='outcome' ? SpireEditor.branchControl(n,set) : null,
-    k.act ? h('select', { class: 'act', 'aria-label': '幕', value: String(n.act), onchange: e => set({ act: int(e.target.value, 1) }, true) },
+    k.act ? h('select', { class: 'act', 'aria-label': '幕', disabled:!!(n.deep||n.order), value: String(n.act), onchange: e => set({ act: int(e.target.value, 1) }, true) },
       [1, 2, 3].map(a => { const ok = a === n.act || choices({ ...n, act: a, from:1 }, bound).length > 0; return h('option', { value: String(a), disabled: !ok, text: `第 ${a} 幕` + (ok ? '' : '（无数据）') }); })) : null,
     k.tier ? h('select', { class: 'tier', 'aria-label': '稀有度', value: n.tier, onchange: e => set({ tier: e.target.value }, true) },
       ['Common', 'Uncommon', 'Rare'].map(t => h('option', { value: t, text: TIER[t] }))) : null,
-    h('button', { class: 'value' + (choices(n, bound).includes(n.value) ? '' : ' bad'), title: '选择目标', onclick: () => n.values?SpireEditor.multiPicker(n,bound,'all'):openPicker(n, bound) },
+    h('button', { class: 'value' + (choices(n, bound).includes(n.value) ? '' : ' bad'), title:n.deep||n.order?'请先移除下钻或相对顺序再更改目标':'选择目标', disabled:!!(n.deep||n.order), onclick: () => n.values?SpireEditor.multiPicker(n,bound,'all'):openPicker(n, bound) },
       h('span', { text: n.values ? SpireSpec.flat(n).length+' 个目标' : name(n.value) }), h('i', { 'aria-hidden': 'true', text: '▾' })),
-    max > 1 ? h('span', { class: 'range' }, '第',
+    max > 1 && !n.order ? h('span', { class: 'range' }, '第',
       h('input', { type: 'number', min: 1, max, value: n.from, 'aria-label': '起始位置', inputmode: 'numeric', onchange: e => { n.from = clamp(int(e.target.value, 1), 1, max); if (n.to < n.from) n.to = n.from; changed(); } }),
       '–',
       h('input', { type: 'number', min: 1, max, value: n.to, 'aria-label': '结束位置', inputmode: 'numeric', onchange: e => { n.to = clamp(int(e.target.value, 1), 1, max); if (n.from > n.to) n.from = n.to; changed(); } }),
@@ -810,7 +824,8 @@ function changed(partyChanged) {
     if (!SpireEditor.rerank(S.run)) S.run=null;
     if (S.page === 'search') renderOutput();
   }
-  if (S.inspected && JSON.stringify(partyBody(S.inspected.party)) !== JSON.stringify(partyBody())) S.inspected = null;
+  if (S.inspected && (JSON.stringify(partyBody(S.inspected.party)) !== JSON.stringify(partyBody()) ||
+      S.inspected.spec && !SpireEffects.same(S.inspected.spec,S.plan?.spec))) S.inspected = null;
   updateActions();
   saveDraft();
   if (S.page === 'inspect' && !S.inspecting) renderOutput();
@@ -896,6 +911,7 @@ function readTask(t) {
   const run=SpireTasks.hydrate(t,cat.service);
   run.spec ||= SpireSpec.capture(run.tree,run.party);
   const compiled=SpireSpec.compile(run.spec,t.version);
+  run.advanced=compiled.advanced;
   run.bonuses=compiled.bonuses;
   run.bonusOnly=compiled.bonusOnly;
   if (run.status==='interrupted' && (run.session.found===t.query.limit ||
@@ -1167,7 +1183,7 @@ async function scanFrom(query,prev,id,continuing) {
   S.run = {
     taskId:id, createdAt:prev?.createdAt||Date.now(), rev:prev?.rev||0,
     query, version: S.version, tree: query.filter, party: clone(S.party),
-    spec:clone(S.plan.spec),bonuses:clone(S.plan.bonuses),bonusOnly:S.plan.bonusOnly,
+    spec:clone(S.plan.spec),advanced:S.plan.advanced,bonuses:clone(S.plan.bonuses),bonusOnly:S.plan.bonusOnly,
     results: prev ? prev.results : [], base: continuing?prev.base:prev ? { scanned: prev.scanned, found: prev.found, cached:prev.cached, ms: prev.ms } : { scanned: 0, found: 0, cached:0, ms: 0 },
     cached: prev?.cached || 0,
     origin: prev ? prev.origin : '', start, next: start, scanned: prev ? prev.scanned : 0, found: prev ? prev.found : 0, ms: prev ? prev.ms : 0,
@@ -1209,8 +1225,15 @@ async function scanFrom(query,prev,id,continuing) {
   }, Math.max(0,ses.autoMs-ses.elapsed));
   const ticker = setInterval(() => { SpireSearch.tick(ses); refresh(); }, 1000);
   try {
-    await SpireSearch.execute(query, ses, {
-      signal:active.signal, request:(body, signal) => post('/api/search', body, signal), update:refresh
+    // Keep the projection in the local TaskRecord for v1 compatibility.
+    // Never send both representations or silently retry a rejected spec.
+    const request=useSpec(run)?{...query,spec:run.spec,bonuses:run.bonuses}:query;
+    await SpireSearch.execute(request, ses, {
+      signal:active.signal, request:(body,signal)=>{
+        if(!body.spec) return post('/api/search',body,signal);
+        const {party,filter,bonuses,...wire}=body;
+        return post('/api/search',wire,signal);
+      },update:refresh
     });
     run.status = ['limit','budget'].includes(ses.reason) ? 'done' : 'stopped';
   } catch (e) {
@@ -1372,6 +1395,10 @@ function updateActions() {
 }
 
 /* ───────── 结果卡片 ───────── */
+function useSpec(ctx) {
+  return !!(ctx?.spec && SpireDrill.enabled() && ctx.spec.party.version===S.version &&
+    (ctx.advanced || ctx.bonuses?.length || ctx.spec.scenarios.length>1 || ctx.spec.scenarios[0].picks.includes('neows_bones')));
+}
 function resultCard(r, ctx) {
   if (r.seedOnly) return h('article',{class:'result'},h('div',{class:'rhead'},
     h('button',{class:'seed',text:r.seed,title:'复制种子',onclick:()=>copy(r.seed)}),
@@ -1380,7 +1407,7 @@ function resultCard(r, ctx) {
       h('button',{class:'text',text:'详情',onclick:()=>openDetail(r,ctx)}))));
   const match = highlights(ctx.bonusOnly?null:ctx.tree, r);
   const acts = r.acts || [];
-  const ev = r.compact ? { ok: true } : evaluateSafe(ctx.tree, r);
+  const ev = r.compact || r.scenario ? { ok: true } : evaluateSafe(ctx.tree, r);
   const hint = routeSummary(r,ctx);
   return h('article', { class: 'result' },
     h('div', { class: 'rhead' },
@@ -1391,6 +1418,7 @@ function resultCard(r, ctx) {
         saveButton(r, ctx.party, ctx.tree,ctx.spec),
         h('button', { class: 'go-route', text: '怎么走', onclick: () => openDetail(r, ctx, 'route') }),
         h('button', { class: 'text', text: '详情', onclick: () => openDetail(r, ctx) }))),
+    ctx.spec?.scenarios.length>1 && r.scenario?h('small',{class:'scenario-label',text:'方案 '+r.scenario+' · '+r.players.map((p,i)=>'P'+(i+1)+' '+(p.pick?name(p.pick):'不指定')).join(' / ')}):null,
     SpireEditor.scoreLine(ctx,r),
     hint ? h('p', {class:'event-hint route-summary', text:hint}) : null,
     h('div', { class: 'acts' }, acts.map((a, i) => h('div', {},
@@ -1430,7 +1458,7 @@ let lastTab = 'overview';
 const expanded = new WeakMap();
 async function openDetail(r, ctx, initialTab) {
   const title = `种子 ${r.seed}`;
-  if (!r.compact || expanded.has(r)) return modal(title, detailView(expanded.get(r) || r, ctx, initialTab), true);
+  if ((!r.compact && (!SpireDrill.enabled()||r.players?.[0]?.effects)) || expanded.has(r)) return modal(title, detailView(expanded.get(r) || r, ctx, initialTab), true);
   const pending = h('div', { class: 'empty', text: '正在读取完整奖励和路线…' });
   const dialog = modal(title, pending, true);
   const request = new AbortController();
@@ -1438,13 +1466,17 @@ async function openDetail(r, ctx, initialTab) {
   dialog.addEventListener('close', cancel, { once: true });
   try {
     const party = partyBody(ctx.party);
-    const response = await post('/api/inspect', { seed: r.seed, party }, request.signal);
+    const body=useSpec(ctx)?{seed:r.seed,spec:ctx.spec}:
+      {seed:r.seed,party,...(SpireDrill.enabled()?{details:true}:{})};
+    const response = await post('/api/inspect', body, request.signal);
     const full = await response.json();
     if (!dialog.open || !pending.isConnected) return;
     if (full.compact || full.seed !== r.seed || full.version !== r.version || full.version !== party.version ||
         full.players?.length !== party.players.length || full.players.some((p, i) => p.hero !== party.players[i])) {
       throw new Error('详情与原种子、队伍或版本不一致，请重新分析。');
     }
+    if(body.spec && (!full.matched || r.scenario && (full.scenario!==r.scenario || full.score!==r.score) ||
+         !SpireSearch.assessment(full,body.spec,ctx.bonuses||[]))) throw Error('命中方案或加分解释不一致，请重新筛选。');
     const content = detailView(full, ctx, initialTab);
     expanded.set(r, full);
     if (ctx===S.run && ctx.bonuses?.length) SpireEditor.drawRanking(ctx);
@@ -1482,12 +1514,23 @@ function describeFilter(n,bound,party) {
   return label + '（' + n.children.map(c=>describeFilter(c,bound || n.kind==='players',party)).join('、') + '）';
 }
 function routeSummary(r,ctx) {
+  if(ctx.advanced && ctx.spec && typeof SpireDrill!=='undefined') {
+    const lines=[];
+    walk(SpireSpec.restore(ctx.spec).tree,n=>{
+      const s=SpireDrill.summary(n);
+      if(s) lines.push((n.mode==='bonus'?'加分 · ':'')+(n.kind==='outcome'?s:name(n.value)+' · '+s));
+    });
+    if(lines.length) return '查询条件 · '+lines.slice(0,2).join(' / ')+(lines.length>2?' …':'')+'。展开「怎么走」核对实际命中与前提。';
+  }
   return ctx.bonusOnly?'':routes.summary(r,ctx.tree,ctx.party,{name,eventHint,runRules});
 }
 function routePlan(r,ctx) {
   const spec=typeof module!=='undefined' && module.exports ? require('./spec.js') : SpireSpec;
   const optional=ctx.bonuses?.length?spec.score(ctx.bonuses,r,seatMatch).bonusHits:[];
-  return routes.plan(r,ctx.party,ctx.tree,{name,openingName,runRules,runEvents,versionText,unlockLabel,
+  const party=r.scenario?{...ctx.party,picks:r.players.map(p=>p.pick)}:ctx.party;
+  const proofs=r.explain && typeof SpireDrill!=='undefined'?SpireDrill.proofs(r,ctx):[];
+  return routes.plan(r,party,ctx.tree,{name,openingName,runRules,runEvents,versionText,unlockLabel,
+    proofs,verified:!!ctx.advanced,sceneCount:ctx.spec?.scenarios?.length,
     tier:TIER,describeFilter,evaluateSafe,seatMatch},optional,ctx.bonusOnly);
 }
 function routeTab(plan) {
@@ -1512,10 +1555,11 @@ function detailView(r, ctx, initialTab) {
   const tabs = [
     ['overview', '概览', () => overviewTab(r, match)],
     ...(foreign ? [] : [['route', '怎么走', () => guide??=routeTab(routePlan(r,ctx))]]),
+    ...(r.players.every(p=>p.effects)?[['effects','下钻',()=>SpireDrill.panel(r,ctx)]]:[]),
     ...(r.players.every(p => p.merchant) ? [['merchant', '首店库存', () => merchantView(r, match)]] : []),
     ...r.players.map((p, i) => [`p${i}`, `P${i + 1} ${name(p.hero)}`, () => playerTab(r, i, match)]),
     ['map', '地图与战斗', () => mapTab(r, match)],
-    ['why', '命中解释', () => ctx.bonusOnly?h('p',{class:'hint',text:'本次没有必选条件。候选种子按上方加分项排序，未知项暂计 0 分。'}):whyTab(r, tree)]
+    ['why', '命中解释', () => r.matched===false || (r.explain&&ctx.advanced)?SpireDrill.explain(r,ctx):ctx.bonusOnly?h('p',{class:'hint',text:'本次没有必选条件。候选种子按上方加分项排序，未知项暂计 0 分。'}):whyTab(r, tree)]
   ];
   const panel = h('div', { class: 'tabpanel' });
   const current = tabs.find(t => t[0] === (initialTab || lastTab)) || tabs[0];
@@ -1532,9 +1576,11 @@ function detailView(r, ctx, initialTab) {
       h('div', { class: 'row' },
         saveButton(r, party, tree,ctx.spec),
         h('button', { text: '复制种子', onclick: () => copy(r.seed) }),
-        h('button', { text: '复制分享文本', onclick: () => copy(shareText(r, party), '已复制分享文本') }),
+        h('button', { text: '复制分享文本', onclick: () => copy(shareText(r, r.scenario?{...party,picks:r.players.map(p=>p.pick)}:party), '已复制分享文本') }),
         h('button', { class: 'text', text: '复制 JSON', onclick: () => { const v = versionInfo(ver); copy(JSON.stringify({ version: v.version, branch: v.branch || '', build: v.build || '', party: partyBody(party), filter: tree ? serialize(tree) : null, spec:ctx.spec, result: r }, null, 2), '已复制 JSON'); } }))),
-    foreign ? null : SpireEditor.scoreLine(ctx,r,true),
+    r.matched===false?h('p',{class:'warn',text:'这颗种子未满足必选条件。以下按默认方案预览。'}):null,
+    ctx.spec?.scenarios?.length>1 && r.scenario?h('p',{class:'scenario-label',text:'方案 '+r.scenario+' · '+r.players.map((p,i)=>'P'+(i+1)+' '+(p.pick?name(p.pick):'不指定')).join(' / ')}):null,
+    foreign || r.matched===false ? null : SpireEditor.scoreLine(ctx,r,true),
     foreign ? h('p', { class: 'err', text: `该结果属于 ${versionText(ver)}，当前载入的是 ${S.version}。名称按当前数据显示，可能有出入；命中解释已停用。` }) : null,
     bar, panel);
 }
@@ -1737,10 +1783,11 @@ async function inspect(noFilter=false) {
   $('#output').replaceChildren(h('div', { class: 'loading' }, h('i'), '正在分析 ', seed, ' …'));
   revealOutput();
   try {
-    const res = await post('/api/inspect', { seed, party: partyBody() });
+    const res = await post('/api/inspect', !noFilter && useSpec(S.plan)?{seed,spec:S.plan.spec}:
+      { seed, party: partyBody(),...(SpireDrill.enabled()?{details:true}:{}) });
     const result = await res.json();
     if (result?.version !== S.version) throw new Error(`服务端返回的是 ${result.version} 的结果，与当前 ${S.version} 不符，已拒绝显示。`);
-    S.inspected = { result, party: clone(S.party), noFilter };
+    S.inspected = { result, party: clone(S.party), noFilter, spec:!noFilter && S.plan?.spec };
   } catch (e) {
     S.inspected = { error: e.message, party: clone(S.party), noFilter };
   } finally {
@@ -1755,7 +1802,7 @@ function inspectView() {
     h('div', { class: 'row' }, h('button', { text: `试试 ${EXAMPLE}（铁甲 · 静默 · 静默，v${S.version}）`, onclick: runExample })));
   if (it.error) return h('div', { class: 'error-state' }, h('h3', { text: '无法分析该种子' }), h('p', { text: it.error }), h('button', { text: '重试', onclick: () => inspect(it.noFilter) }));
   return h('div', { class: 'panel' }, detailView(it.result, it.noFilter ? { party:it.party,tree:null } : { party: it.party,
-    tree: S.plan?.filter, spec:S.plan?.spec, bonuses:S.plan?.bonuses, bonusOnly:S.plan?.bonusOnly }));
+    tree: S.plan?.filter, advanced:S.plan?.advanced, spec:S.plan?.spec, bonuses:S.plan?.bonuses, bonusOnly:S.plan?.bonusOnly }));
 }
 
 /* ───────── 收藏 ───────── */
@@ -1840,7 +1887,7 @@ function importSaved() {
         if (!validUnlocks(x.party, version)) continue;
         if (x.party.shop_after != null) party.shop_after = x.party.shop_after;
         setUnlocks(party, levels(x.party));
-        if (party.picks.some(x => x === 'neows_bones' || (same && x && !openings(party).includes(x)))) continue;
+        if (party.picks.some(x => x === 'neows_bones' && party.version!=='0.115.0' || (same && x && !openings(party).includes(x)))) continue;
         const key = savedKey(seed, party);
         if (all.some(y => y.key === key)) continue;
         const context=SpireEditor.savedContext(x,party,true);
@@ -1944,7 +1991,7 @@ function openHelp() {
     h('h4', { text: '筛选种子' }),
     h('ol', {},
       h('li', { text: '按时间轴展开各幕，点卡片选择目标。逻辑视图可组合任一、排除或同一人满足。两个视图共用一份条件。' }),
-      h('li', { text: '必须项都要出现，任一项至少出现一项，排除项都不能出现。加分只改变已返回种子的排序。精简结果未包含的项目先按未知处理，展开详情后会补算。橙色路线依赖项仅能加分。' }),
+      h('li', { text: '必须项都要出现，任一项至少出现一项，排除项都不能出现。加分只改变已返回种子的排序。0.115.0 由服务端按最优领取方案评分。依赖路线状态的事件仅能加分，状态未知时计 0 分。' }),
       h('li', { text: '选择人数与每个席位的角色。多人模式下席位顺序会影响结果，请与大厅顺序一致。' }),
       h('li', { text: '在条件树中组合条件：全部满足 = AND，任一满足 = OR，排除 = NOT（只放一项）。' }),
       h('li', { text: '“同一人满足”要求同一位玩家同时满足组内全部个人条件，并可设定“至少 N 人”。组内条件不再选择席位。' }),
@@ -1996,6 +2043,7 @@ async function fetchCatalog(version) {
 }
 function applyCatalog(c) {
   cat = c;
+  aliases=Object.fromEntries(Object.entries(c.names||{}).map(([k,v])=>[k.replaceAll('_','').toUpperCase(),v]));
   if (Array.isArray(c.versions) && c.versions.length) meta.versions = c.versions;
   if ('detected' in c) meta.detected = c.detected || null;
   if (c.branch) meta.branch = c.branch;

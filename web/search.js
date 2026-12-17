@@ -43,8 +43,8 @@ const SpireSearch = (() => {
   }
   // Only serialise confirmed frames and active time. A reader, pending bytes
   // and the page-specific performance clock must never outlive a document.
-  function snapshot({start,next,scanned,found,cached,elapsed,slices,estimated,autoMs,retryAt}) {
-    return {start,next,scanned,found,cached,elapsed,slices,estimated,autoMs,retryAt};
+  function snapshot({start,next,scanned,found,cached,elapsed,slices,estimated,autoMs,retryAt,bottlenecks}) {
+    return {start,next,scanned,found,cached,elapsed,slices,estimated,autoMs,retryAt,...(bottlenecks?{bottlenecks}:{})};
   }
   function tick(s, now = clock()) {
     if (s.began == null) return;
@@ -55,6 +55,22 @@ const SpireSearch = (() => {
     s.eta = s.scanned && s.elapsed && (observed || s.estimated)
       ? observed ? s.elapsed / observed : s.estimated * s.elapsed / s.scanned
       : null;
+  }
+  const validHints=items=>Array.isArray(items) && items.length<=3 && items.every(x=>x && typeof x.path==='string' &&
+    /^1(?:\.[1-9]\d?){0,10}$/.test(x.path) && Number.isSafeInteger(x.without) && x.without>=1);
+  function assessment(row,spec,bonuses) {
+    const scene=Number.isSafeInteger(row.scenario) && spec?.scenarios?.[row.scenario-1];
+    if (!scene || !Array.isArray(row.players) || row.players.length!==scene.picks.length ||
+        row.players.some((p,i)=>!p || p.pick!==scene.picks[i] || p.hero!==spec.party.players[i])) return null;
+    const index=path=>bonuses.findIndex(b=>b.path===path);
+    const map=paths=>Array.isArray(paths) && paths.length<=bonuses.length ? paths.map(index):null;
+    const hits=row.bonus?.hits??map(row.explain?.bonusHits);
+    const unknown=row.bonus?.unknown??map(row.explain?.unknown);
+    if(!Array.isArray(hits)||!Array.isArray(unknown)||hits.length+unknown.length>bonuses.length) return null;
+    const ids=[...hits,...unknown];
+    if(new Set(ids).size!==ids.length || ids.some(i=>!Number.isSafeInteger(i)||i<0||i>=bonuses.length) ||
+       row.score!==hits.reduce((s,i)=>s+bonuses[i].weight,0)) return null;
+    return {hits,unknown};
   }
   function commit(query, s, piece, p) {
     if (p.error) throw new Error(p.error);
@@ -80,17 +96,32 @@ const SpireSearch = (() => {
     // in traversal order, including the Z...Z to 0...0 boundary.
     const from = s.next || p.start;
     const wraps = p.next < from;
-    let lower = from;
-    for (const r of reused ? [] : p.results) {
-      if (!valid(r.seed) || (wraps && lower >= from ? r.seed < lower && r.seed >= p.next :
-          r.seed < lower || r.seed >= p.next)) throw new Error('命中顺序与断点不一致，已停止。');
-      lower = advance(r.seed, 1);
+    const byScore=(a,b)=>b.score-a.score || (a.seed<b.seed?-1:a.seed>b.seed?1:0);
+    const traversal=(a,b)=>Number(a<from)-Number(b<from) || (a<b?-1:a>b?1:0);
+    const ranked=query.spec && query.bonuses.length>0;
+    const seen=new Set();
+    for(const [i,r] of p.results.entries()) {
+      if(query.spec && !assessment(r,query.spec,query.bonuses))
+        throw new Error('领取方案或加分明细与查询不一致，已停止。');
+      if(!valid(r.seed) || seen.has(r.seed) || !reused &&
+        !(wraps?r.seed>=from||r.seed<p.next:r.seed>=from&&r.seed<p.next) ||
+        i && (ranked?byScore(p.results[i-1],r)>0:!reused && traversal(p.results[i-1].seed,r.seed)>=0))
+        throw new Error('命中顺序与断点不一致，已停止。');
+      seen.add(r.seed);
+    }
+    if(ranked) {
+      piece.ranks??=[];
+      piece.ranks.push(...p.results.map(({score,seed})=>({score,seed})));
+      if(p.done && (!Array.isArray(p.ranking)||p.ranking.length!==piece.ranks.length||
+          piece.ranks.sort(byScore).some((item,i)=>item.seed!==p.ranking[i])))
+        throw new Error('分片排名与已收结果不一致，已停止。');
     }
     s.start ||= p.start;
     if (reused) s.cached = p.cached;
     s.next = p.next;
     s.scanned += p.scanned - piece.scanned;
     s.found += p.found - piece.found;
+    if (p.bottlenecks?.length && validHints(p.bottlenecks)) s.bottlenecks=p.bottlenecks;
     if (Number.isSafeInteger(p.estimated_seeds) && p.estimated_seeds > 0) s.estimated = p.estimated_seeds;
     Object.assign(piece, {start:p.start, scanned:p.scanned, found:p.found, done:p.done, reason:p.stop_reason});
   }
@@ -201,7 +232,7 @@ const SpireSearch = (() => {
       await wait(260 + Math.floor(random() * 280), signal);
     }
   }
-  return {create, execute, tick, advance, retryAfter, snapshot, valid};
+  return {create, execute, tick, advance, retryAfter, snapshot, valid, assessment, validHints};
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = SpireSearch;
 
@@ -220,6 +251,7 @@ const SpireTasks = (() => {
   const uuidOK = v => typeof v === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(v);
   const count = (v,max=Number.MAX_SAFE_INTEGER,min=0) => Number.isSafeInteger(v) && v>=min && v<=max;
   const id = s => typeof s==='string' && /^[\w.]{1,100}$/.test(s);
+  const appId = s => typeof s==='string' && /^[\w.+-]{1,100}$/.test(s);
   const vec = (v,max,fn,min=0) => Array.isArray(v) && v.length>=min && v.length<=max && v.every(fn);
   const canonical = v => JSON.stringify(v,(_,x)=>x && typeof x==='object' && !Array.isArray(x)
     ? Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])) : x);
@@ -227,12 +259,12 @@ const SpireTasks = (() => {
     return canonical({party,filter,limit,budget,compact:!!compact,fresh:!!fresh,spec});
   }
   function validSpec(t) {
-    if (t.spec===undefined) return true;
+    if (t.spec===undefined) return {bonuses:[]};
     try {
       const api=typeof module!=='undefined' && module.exports?require('./spec.js'):SpireSpec;
       const parsed=api.compile(t.spec,t.version);
       return canonical(parsed.party)===canonical(t.query.party) &&
-        canonical(parsed.filter)===canonical(t.query.filter);
+        canonical(parsed.filter)===canonical(t.query.filter) && parsed;
     } catch {return false;}
   }
   function treeOK(tree) {
@@ -248,25 +280,33 @@ const SpireTasks = (() => {
     }
     return visit(tree,0);
   }
-  function preview(row) {
+  function preview(row,run) {
     if (row.seedOnly) return {seed:row.seed};
     const {seed,version,groups=[]} = row;
     const players = row.players.map(({hero,offer,pick,capsule})=>({hero,offer,pick,capsule:capsule||[]}));
     const acts = row.acts.map(({map,bosses,ancient})=>({map,bosses,ancient}));
-    return {seed,version,compact:true,players,acts,groups};
+    const bonus=row.scenario==null?null:SpireSearch.assessment(row,run.spec,run.bonuses||[]);
+    return {seed,version,compact:true,players,acts,groups,...(bonus?{bonus,score:row.score,scenario:row.scenario}:{})};
   }
-  function rowOK(row,party) {
+  function rowOK(row,party,spec,plan,app) {
     const n = party.players.length;
     if (!row || !SpireSearch.valid(row.seed)) return false;
     if (!row.compact) return Object.keys(row).length===1;
+    const ranked=row.scenario!==undefined || row.bonus!==undefined || row.score!==undefined;
+    // Earlier summaries carried no score. They can be viewed, but changing
+    // the application version already prevents resuming that checkpoint.
+    if(ranked && !SpireSearch.assessment(row,spec,plan.bonuses) ||
+        !ranked && plan.advanced && !(app==='1.3.0' && spec?.scenarios?.length===1)) return false;
+    const picks=ranked?spec.scenarios[row.scenario-1].picks:party.picks;
     return row.compact===true && row.version===party.version &&
-      vec(row.players,n,(p,i)=>p && p.hero===party.players[i] && p.pick===party.picks[i] &&
+      vec(row.players,n,(p,i)=>p && p.hero===party.players[i] && p.pick===picks[i] &&
         vec(p.offer,3,id,3) && vec(p.capsule,4,id),n) &&
       vec(row.acts,3,a=>a && id(a.map) && (!a.ancient || id(a.ancient)) && vec(a.bosses,2,id,1),3) &&
       vec(row.groups,100,g=>vec(g,n,i=>count(i,n-1)));
   }
   function valid(t) {
-    if (!t || t.schema!==1 || !uuidOK(t.taskId) || !id(t.version) || !id(t.app) ||
+    const plan=t && validSpec(t);
+    if (!t || t.schema!==1 || !uuidOK(t.taskId) || !id(t.version) || !appId(t.app) ||
         !count(t.updatedAt) || !count(t.createdAt,t.updatedAt) || !count(t.rev) ||
         !['running','interrupted','done','stopped','error'].includes(t.status) ||
         typeof t.stopReason!=='string' || typeof t.trimmed!=='boolean') return false;
@@ -274,7 +314,7 @@ const SpireTasks = (() => {
     if (!c || !s || !p || p.version!==t.version || !vec(p.players,4,id,1) || !count(p.ascension,10) ||
         !vec(p.picks,p.players.length,x=>x===''||id(x),p.players.length) || !treeOK(q.filter) ||
         !count(q.limit,200,1) || !count(q.budget,100000000,1) || !count(q.workers,1024) ||
-        typeof q.fresh!=='boolean' || typeof q.compact!=='boolean' || !validSpec(t) || t.queryKey!==key(q,t.spec) ||
+        typeof q.fresh!=='boolean' || typeof q.compact!=='boolean' || !plan || t.queryKey!==key(q,t.spec) ||
         !count(t.rounds,1000000,1) || !count(t.elapsed) || !SpireSearch.valid(c.origin) ||
         !SpireSearch.valid(c.next) || !count(c.scanned) || !count(c.found,200*t.rounds) ||
         !count(c.cached,Math.min(200,c.found)) || c.found-c.cached>c.scanned ||
@@ -286,8 +326,9 @@ const SpireTasks = (() => {
           (s.found!==c.found || s.cached!==c.cached || s.scanned!==c.scanned || s.elapsed!==t.elapsed)) ||
         !count(s.scanned,Math.min(c.scanned,q.budget*Math.max(1,s.slices))) ||
         (!s.autoMs && s.scanned>q.budget) || (s.estimated!=null && !count(s.estimated)) ||
+        (s.bottlenecks!=null&&!SpireSearch.validHints(s.bottlenecks)) ||
         SpireSearch.advance(s.start,s.scanned)!==c.next ||
-        !vec(t.results,Math.min(c.found,200),row=>rowOK(row,p)) ||
+        !vec(t.results,Math.min(c.found,200),row=>rowOK(row,p,t.spec,plan,t.app)) ||
         new Set(t.results.map(r=>r.seed)).size!==t.results.length) return false;
     return t.trimmed || t.results.length===c.found;
   }
@@ -295,7 +336,7 @@ const SpireTasks = (() => {
     const {party,filter,limit,budget,workers,compact,fresh} = run.query;
     const query={party,filter,limit,budget,workers,compact:!!compact,fresh:!!fresh};
     const cursor={origin:run.origin,next:run.next,scanned:run.scanned,found:run.found,cached:run.cached};
-    const results=run.results.slice(-200).map(preview);
+    const results=run.results.slice(-200).map(row=>preview(row,run));
     return {schema:1,taskId:run.taskId,rev:++run.rev,app,build,version:run.version,query,queryKey:key(query,run.spec),
       ...(run.spec?{spec:run.spec}:{}),
       cursor,round:SpireSearch.snapshot(run.session),rounds:run.rounds,elapsed:run.ms,

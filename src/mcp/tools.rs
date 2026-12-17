@@ -5,7 +5,7 @@ use super::{
 use crate::{
     catalog::{Party, RELEASES},
     query::Rule,
-    search::{Inspection, Request, Scan},
+    search::{DetailedInspection, Request, Scan},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -72,10 +72,15 @@ pub(super) fn list() -> Value {
     let seed = json!({"type":"string","description":"游戏种子，1–12 位英文字母或数字。"});
     let party = party_schema();
     let rule = rule_schema(&kinds);
+    let spec = json!({"type":"object","required":["schema","party","root"],"additionalProperties":false,
+        "description":"条件格式 2。与顶层 party、filter 互斥。开局领取放在 scenarios，每套按席位排列。下钻数据限 0.115.0。",
+        "properties":{"schema":{"const":2},"party":party,"root":{"type":"object"},
+            "scenarios":{"type":"array","maxItems":4,"items":{"type":"object","required":["picks"]}},
+            "rank":{"type":"object"}}});
     let catalog = tool(
         "sts2_catalog",
         "查询本地规则版本、角色或指定条件可用的目标及中文名。省略 party 时按 0.115.0 单人铁甲战士计算。省略 kind 列出版本和支持的类型。",
-        json!({"party":party,"kind":{"type":"string","enum":kinds},
+        json!({"party":party,"kind":{"type":"string","enum":kinds},"effects":{"type":"string","maxLength":32,"description":"0.115.0 下钻池名，branches 列事件分支。省略 kind 查询可用池名。"},
             "act":{"type":"integer","minimum":1,"maximum":3},
             "who":{"type":"integer","minimum":-1,"maximum":4},
             "tier":{"type":"string","enum":["Common","Uncommon","Rare"]},
@@ -85,36 +90,43 @@ pub(super) fn list() -> Value {
         }),
         &[],
     );
-    let inspect = tool(
+    let mut inspect = tool(
         "sts2_inspect",
         "分析单颗种子的开局、战斗、遗物、宝箱、三幕和可用的首店库存。events 是原始队列，核对触发条件请用 sts2_route_guide。",
-        json!({"party":party,"seed":seed}),
-        &["party", "seed"],
+        json!({"party":party,"spec":spec,"seed":seed,"details":{"type":"boolean"}}),
+        &["seed"],
     );
-    let search = tool(
+    let mut search = tool(
         "sts2_search",
-        "按条件搜种，返回紧凑命中和下一颗 next。单次最多 5 秒 CPU、20 秒墙钟。延续同一查询时把 next 传给 start。省略 start 将随机起扫。命中后用相同的 party、filter 和 seed 生成路线。",
-        json!({"party":party,"filter":rule,
+        "按条件搜种，返回紧凑命中和下一颗 next。单次最多 5 秒 CPU、20 秒墙钟。延续同一查询时把 next 传给 start。省略 start 将随机起扫。命中后用相同的 spec 或 party、filter 和种子码生成路线。",
+        json!({"party":party,"filter":rule,"spec":spec,
             "start":{"type":"string","description":"12 位起始种子或空串。"},
             "limit":{"type":"integer","minimum":1,"maximum":MAX_RESULTS,"default":5},
             "budget":{"type":"integer","minimum":1,"maximum":MAX_BUDGET,"default":100000}
         }),
-        &["party", "filter"],
+        &[],
     );
-    let route = tool(
+    let mut route = tool(
         "sts2_route_guide",
         "根据实际命中生成中文攻略，列出席位、场次、货架、事件顺序及前置要求。传入原 filter 获得约束。不能由候选队列推断地图岔路。",
-        json!({"party":party,"seed":seed,"filter":rule}),
-        &["party", "seed"],
+        json!({"party":party,"spec":spec,"seed":seed,"filter":rule}),
+        &["seed"],
     );
+    for item in [&mut inspect, &mut route] {
+        item["inputSchema"]["oneOf"] =
+            json!([{"required":["party"]},{"required":["spec"],"not":{"required":["filter"]}}]);
+    }
+    search["inputSchema"]["oneOf"] = json!([{"required":["party","filter"],"not":{"required":["spec"]}},
+        {"required":["spec"],"not":{"anyOf":[{"required":["party"]},{"required":["filter"]}]}}]);
     json!({"tools":[catalog,inspect,search,route]})
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Search {
-    party: Party,
-    filter: Rule,
+    party: Option<Party>,
+    filter: Option<Rule>,
+    spec: Option<Value>,
     #[serde(default)]
     start: String,
     #[serde(default = "limit")]
@@ -143,7 +155,10 @@ pub(super) const NAMES: [&str; 4] = [
 
 pub(super) fn prepare(name: &str, args: Value) -> Result<Job, String> {
     if (name != "sts2_catalog" || args.get("party").is_some())
-        && args.get("party").is_none_or(|p| p.get("version").is_none())
+        && args
+            .get("party")
+            .or_else(|| args.get("spec")?.get("party"))
+            .is_none_or(|p| p.get("version").is_none())
     {
         return Err("请在 party 中明确指定 version 和 players，避免误用其他版本的规则。".into());
     }
@@ -159,17 +174,25 @@ pub(super) fn prepare(name: &str, args: Value) -> Result<Job, String> {
     }
     let result = match name {
         "sts2_catalog" => parse::<Lookup>(args)?.run()?,
-        "sts2_inspect" => parse::<Inspection>(args)?.inspect()?,
+        "sts2_inspect" => parse::<DetailedInspection>(args)?.inspect()?,
         "sts2_route_guide" => parse::<Guide>(args)?.run()?,
         "sts2_search" => {
             let q = parse::<Search>(args)?;
             if !(1..=MAX_RESULTS).contains(&q.limit) || !(1..=MAX_BUDGET).contains(&q.budget) {
                 return Err("每次 MCP 搜索可返回 1–10 颗，扫描上限为 1–10,000,000。".into());
             }
+            let (party, filter, spec) = match (q.party, q.filter, q.spec) {
+                (Some(p), Some(f), None) => (p, f, None),
+                (None, None, Some(raw)) => {
+                    let (p, f, s) = crate::spec::Program::compile(raw)?;
+                    (p, f, Some(Box::new(s)))
+                }
+                _ => return Err("请传入 spec 或 party 与 filter。".into()),
+            };
             let request = Request {
-                party: q.party,
-                filter: q.filter,
-                spec: None,
+                party,
+                filter,
+                spec,
                 start: q.start,
                 limit: q.limit,
                 budget: q.budget,
