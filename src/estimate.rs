@@ -175,6 +175,19 @@ impl Model<'_> {
                 &region.events,
                 r.to.min(region.events.len() - 1).saturating_sub(r.from - 1),
             ),
+            EventStatic => {
+                if !region.events.contains(&r.value)
+                    || !data.event_allowed(&r.value, r.act, p.multi())
+                {
+                    return 0.0;
+                }
+                let n = region.events.len();
+                let k = data.candidate_count(region, r.act, p.multi());
+                let span = |len| r.to.min(len).saturating_sub(r.from - 1) as f64;
+                // The ancient removes either one of n-k blocked items or
+                // one of k candidates, possibly the target itself.
+                ((n - k) as f64 * span(k) / k as f64 + span(k - 1)) / n as f64
+            }
             Elite => in_pool(&region.elite, width),
             Enemy => {
                 let weak = if r.act == 1 { 3 } else { 2 };

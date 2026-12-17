@@ -160,6 +160,17 @@ def smoke(url):
         assert [p["offer"][2] for p in expected["players"]] == ["silken_tress"] * 3
         player = expected["players"][0]
         act = expected["acts"][0]
+        candidates = {"kind":"eventstatic","value":"UnrestSite","from":4,"to":4}
+        live = dict(query, party=party, filter=candidates, limit=1, budget=1)
+        if version == "0.115.0":
+            assert len(cat["data"]["event_rules"]) >= 32
+            assert act["events"][3:6] == ["DollRoom","StoneOfAllTime","UnrestSite"]
+            assert json.loads(call("/api/search", live).splitlines()[-1])["results"] == [expected]
+            reject("/api/search",dict(live,filter=dict(candidates,value="DollRoom")))
+            reject("/api/search",dict(live,filter=dict(candidates,value="FakeMerchant",act=2)))
+        else:
+            assert "event_rules" not in cat["data"]
+            reject("/api/search",live)
         assert act["bosses"] == ["VantomBoss" if main else "CeremonialBeastBoss"]
         for kind, value in [
             ("opening", "silken_tress"), ("card", player["fights"][0]["cards"][0]),

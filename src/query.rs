@@ -24,6 +24,7 @@ pub enum Kind {
     Boss,
     Ancient,
     Event,
+    EventStatic,
     Elite,
     Enemy,
     Chest,
@@ -130,12 +131,18 @@ impl Rule {
         }
     }
 
-    fn in_region(&self, data: &Catalog, name: &str) -> bool {
+    fn in_region(&self, party: &Party, name: &str) -> bool {
+        let data = party.version.data();
         let region = &data.maps[name];
         match self.kind {
             Map => self.value == name,
             Boss => region.boss.contains(&self.value),
             Event => self.from < region.events.len() && region.events.contains(&self.value),
+            EventStatic => {
+                region.events.contains(&self.value)
+                    && data.event_allowed(&self.value, self.act, party.multi())
+                    && self.from <= data.event_max(region, self.act, party.multi())
+            }
             Elite => region.elite.contains(&self.value),
             Enemy => {
                 let weak = if self.act == 1 { 3 } else { 2 };
@@ -192,10 +199,10 @@ impl Rule {
                 })
             }
             Map => matches!(id, "Overgrowth" | "Underdocks"),
-            Boss | Elite | Enemy | Event => self
+            Boss | Elite | Enemy | Event | EventStatic => self
                 .regions()
                 .iter()
-                .any(|name| self.in_region(party.version.data(), name)),
+                .any(|name| self.in_region(party, name)),
             Ancient => ANCIENTS[self.act - 1].contains(&id),
             Chest => {
                 party
@@ -276,6 +283,18 @@ impl Rule {
         if !(1..=3).contains(&self.act) || !TIERS.contains(&self.tier.as_str()) {
             return Err("幕数或遗物稀有度无效。".into());
         }
+        if self.kind == EventStatic {
+            let data = p.version.data();
+            if data.event_rules.is_empty() {
+                return Err("本版本没有事件前提数据，请改查原始事件队列。".into());
+            }
+            if !data.event_allowed(&self.value, self.act, p.multi()) {
+                return Err(format!(
+                    "当前幕数或队伍人数不满足「{}」的事件前提。",
+                    self.value
+                ));
+            }
+        }
         let max = match self.kind {
             Card | Potion | Gold | ShopPotion | ShopRelic => 3,
             ShopCard => 7,
@@ -291,10 +310,18 @@ impl Rule {
                     .min()
                     .unwrap()
             }
-            Event => self
+            Event | EventStatic => self
                 .regions()
                 .iter()
-                .map(|&name| p.version.data().maps[name].events.len() - 1)
+                .map(|&name| {
+                    let data = p.version.data();
+                    let region = &data.maps[name];
+                    if self.kind == EventStatic {
+                        data.event_max(region, self.act, p.multi())
+                    } else {
+                        region.events.len() - 1
+                    }
+                })
                 .max()
                 .unwrap(),
             Enemy => (if p.multi() { 15 } else { 16 }) - self.act,
@@ -369,7 +396,7 @@ impl Rule {
             ShopRelic if early_shops => 3,
             Card | Potion | Gold if early_shops && self.to > 1 => 4,
             Card | Potion | Gold | ShopPotion => 2,
-            Event if self.act == 1 => 5,
+            Event | EventStatic if self.act == 1 => 5,
             Chest | ShopRelic => 5,
             Shop | Relic | Capsule => 6,
             ShopCard => 8,
@@ -402,7 +429,7 @@ impl Rule {
             self.children
                 .iter()
                 .filter(|c| c.kind == Map || c.act == 1)
-                .all(|c| c.in_region(p.version.data(), m))
+                .all(|c| c.in_region(p, m))
         }) {
             return Err("第一幕区域、首领或遭遇条件互相冲突。".into());
         }
@@ -479,6 +506,16 @@ impl Rule {
             Map => r.map() == self.value.as_str(),
             Chest => r.chests()[self.act - 1].contains(&self.value.as_str()),
             Event => self.window(r.events(self.act)),
+            EventStatic => {
+                let data = r.party.version.data();
+                let multi = r.party.multi();
+                r.events(self.act)
+                    .iter()
+                    .filter(|id| data.event_allowed(id, self.act, multi))
+                    .take(self.to)
+                    .skip(self.from - 1)
+                    .any(|id| *id == self.value.as_str())
+            }
             _ => {
                 let a = r.act(self.act);
                 match self.kind {

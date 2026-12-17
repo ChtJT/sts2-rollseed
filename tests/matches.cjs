@@ -2,6 +2,26 @@
 'use strict';
 const assert = require('node:assert/strict');
 const { leaf, group, evaluate, highlights, serialize, normalizeSeed, parseInstall } = require('../web/app.js');
+const { eventRows, applyCatalog } = require('../web/app.js');
+const rules = require('../data/events115.json');
+const catalog = {version:'0.115.0', data:{event_rules:rules}};
+applyCatalog(catalog);
+const events = ['MorphicGrove','A','B','DollRoom','StoneOfAllTime','UnrestSite','WhisperingHollow'];
+const observed = {version:catalog.version,players:[{}, {}, {}], acts:[{events}]};
+const staticTarget = leaf('eventstatic','UnrestSite',{from:4,to:4});
+assert.equal(evaluate(staticTarget,observed).pos,4);
+assert.equal(evaluate(leaf('event','DollRoom',{from:4,to:4}),observed).pos,4);
+assert(!evaluate(leaf('eventstatic','DollRoom',{from:4,to:4}),observed).ok);
+assert(!evaluate(staticTarget,{...observed,version:'0.113.1'}).ok);
+assert.deepEqual(eventRows(events,1,3,rules).map(x=>x.rank),[1,2,3,0,0,4,5]);
+for (let size = 1; size <= 4; size++) {
+  for (const [key,act,count] of [['Overgrowth',1,23],['Underdocks',1,22],['Hive',2,28],['Glory',3,20]]) {
+    const rows = eventRows(require('../data/beta.json').events[key],act,size,rules);
+    assert.equal(rows.filter(x=>x.rank).length,count - Number(size>1 && act>1));
+    assert.equal(rows.find(x=>x.id==='FakeMerchant').blocked,size>1 || act===1);
+    assert(rows.filter(x=>['WarHistorianRepy','RelicTrader','GraveOfTheForgotten'].includes(x.id)).every(x=>!!x.rank && !!x.note));
+  }
+}
 
 const player = (cost, sale, drop) => ({
   offer: ['A', 'B', 'C'],

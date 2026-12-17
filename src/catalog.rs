@@ -176,6 +176,18 @@ pub struct MerchantPools {
     pub multi: Pools,
     pub excluded: Vec<String>,
 }
+/// Only act and party size are known before a route is played. Notes on
+/// gold, health, cards or inventories never remove an event from a search.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventRule {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub acts: Vec<usize>,
+    pub solo: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Catalog {
     pub roster: BTreeMap<String, Deck>,
@@ -187,6 +199,31 @@ pub struct Catalog {
     pub card_unlocks: BTreeMap<String, [Vec<String>; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merchant: Option<MerchantPools>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub event_rules: BTreeMap<String, EventRule>,
+}
+
+impl Catalog {
+    pub fn event_allowed(&self, id: &str, act: usize, multi: bool) -> bool {
+        self.event_rules.get(id).is_none_or(|rule| {
+            (!rule.solo || !multi) && (rule.acts.is_empty() || rule.acts.contains(&act))
+        })
+    }
+
+    pub fn candidate_count(&self, region: &Region, act: usize, multi: bool) -> usize {
+        region
+            .events
+            .iter()
+            .filter(|id| self.event_allowed(id, act, multi))
+            .count()
+    }
+
+    /// The ancient may have consumed a forbidden event, leaving every
+    /// allowed item in the raw queue. Do not subtract a second position.
+    pub fn event_max(&self, region: &Region, act: usize, multi: bool) -> usize {
+        self.candidate_count(region, act, multi)
+            .min(region.events.len() - 1)
+    }
 }
 pub static DATA: LazyLock<Catalog> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../data/main.json")).expect("invalid catalog")
@@ -254,6 +291,8 @@ fn beta_catalog(version: Version) -> Catalog {
                 .expect("invalid merchant pools");
         data.card_unlocks = unlocks113;
         if version == Version::Beta115 {
+            data.event_rules = serde_json::from_str(include_str!("../data/events115.json"))
+                .expect("invalid 0.115.0 event rules");
             data.card_unlocks.get_mut("Fool").expect("Fool packs")[0] = delta115.fool_first_group;
             for id in delta115.removed {
                 stock.types.remove(&id);

@@ -60,7 +60,8 @@ const KINDS = {
   map: { label: '第一幕地图', max: () => 1 },
   boss: { label: '首领', act: true, max: () => 1 },
   ancient: { label: '先古之民', act: true, max: () => 1 },
-  event: { label: '事件队列', act: true, max: r => eventMax(r.act), unit: '位' },
+  eventstatic: { label: '事件候选', act: true, max: candidateMax, unit: '位' },
+  event: { label: '原始事件队列（高级）', act: true, max: r => eventMax(r.act), unit: '位' },
   elite: { label: '精英战', act: true, max: r => limit('elite', r.act, null) ?? 15, unit: '场' },
   enemy: { label: '普通战', act: true, max: (r, p) => limit('enemy', r.act, p) ?? (p.players.length > 1 ? [14, 13, 12] : [15, 14, 13])[r.act - 1], unit: '场' },
   chest: { label: '宝箱遗物', act: true, max: () => 1 }
@@ -68,7 +69,6 @@ const KINDS = {
 const PERSONAL = Object.keys(KINDS).filter(k => KINDS[k].personal);
 const NOTES = [
   ['解锁进度', '默认全部内容已解锁、各幕已发现。角色卡牌解锁设置会调整对应席位的普通战和首店角色卡池。'],
-  ['事件队列', '事件按本幕抽取顺序给出，不保证对应第几个问号房间必出。'],
   ['普通战', '只预测开局后前三场连续普通战的奖励。卡牌展示次序、附魔与升级状态不参与核对。'],
   ['宝箱', '宝箱遗物未扣除其他途径额外领取的遗物。'],
   ['多人', '候选出现不代表能同时领取。领取顺序、投票与共享变牌均未模拟。']
@@ -112,6 +112,14 @@ function heroes() {
   return uniq(listed).filter(k => Object.hasOwn(cat.data.roster, k));
 }
 const openings = (p = S.party) => (multi(p) ? cat.multi : cat.solo).slice();
+function openingTag(id,version = S.version) {
+  if (version !== '0.115.0') return '';
+  if (id === 'massive_scroll') return '仅多人';
+  return id === 'silver_crucible' || id === 'winged_boots' ? '仅单人' : '';
+}
+function openingName(id, version) {
+  return [name(id), openingTag(id,version)].filter(Boolean).join(' · ');
+}
 const uniq = a => [...new Set(a)];
 // 遗物袋长度按版本数据计算；未指定席位时取队伍中最短的袋子，保证每位玩家都有该位置。
 function bagLength(tier, r) {
@@ -129,6 +137,57 @@ function eventMax(act) {
   if (fixed != null) return fixed;
   const lens = regions(act).map(m => cat.data.maps[m].events?.length || 0);
   return Math.max(1, Math.max(0, ...lens) - 1);
+}
+function eventStatus(id, act, count, rules) {
+  const rule = rules?.[id];
+  if (!rule) return { blocked:false, tag:'', note:'' };
+  const tag = [rule.acts?.length && '仅第 ' + rule.acts.join('、') + ' 幕', rule.solo && '仅单人'].filter(Boolean).join(' · ');
+  const blocked = !!(rule.acts?.length && !rule.acts.includes(act) || rule.solo && count > 1);
+  return { blocked, tag, note:rule.note || '' };
+}
+function eventRows(items, act, count, rules) {
+  let rank = 0;
+  return items.map((id, i) => {
+    const status = eventStatus(id, act, count, rules);
+    return { id, ...status, raw:i+1, rank:status.blocked ? 0 : ++rank };
+  });
+}
+function runRules(run) {
+  return run.version === cat?.version ? cat?.data?.event_rules : null;
+}
+function runEvents(run, i) {
+  return eventRows(run.acts[i].events, i+1, run.players.length, runRules(run));
+}
+function candidateRegions(r) {
+  const maps = regions(r.act);
+  if (r.act !== 1) return maps;
+  // Only a map in the same positive conjunction can narrow the picker.
+  let required = false, map;
+  function visit(n) {
+    if (!n) return;
+    if (n === r) required = true;
+    if (n.kind === 'map') map = n.value;
+    if (n.kind === 'all') n.children.forEach(visit);
+  }
+  visit(S.tree);
+  return required && maps.includes(map) ? [map] : maps;
+}
+function candidatePools(r, party) {
+  if (!cat.data.event_rules) return [];
+  return candidateRegions(r).map(m => {
+    const raw = cat.data.maps[m].events;
+    const items = raw.filter(id => !eventStatus(id, r.act, party.players.length, cat.data.event_rules).blocked);
+    return {items, max:Math.min(raw.length - 1, items.length)};
+  });
+}
+function candidateMax(r, party) {
+  return Math.max(1, ...candidatePools(r,party).map(a=>a.max), cat.data.event_rules ? 0 : eventMax(r.act));
+}
+function eventHint(n, count, rules) {
+  if (!rules || !['event','eventstatic'].includes(n.kind)) return '';
+  const status = eventStatus(n.value,n.act,count,rules);
+  if (status.blocked) return status.tag + '，本局会跳过';
+  return [status.tag, status.note].filter(Boolean).join(' · ');
 }
 // 服务端可选提供 limits 覆盖：{event:[..], elite:[..], enemy:{solo:[..],multi:[..]}}
 function limit(kind, act, party) {
@@ -211,7 +270,8 @@ function choiceGroups(rule, bound) {
     case 'map': return [{ label: '第一幕', items: regions(1) }];
     case 'boss': return flat('首领', maps.flatMap(m => m.boss));
     case 'ancient': return [{ label: '先古之民', items: (cat.ancients?.[rule.act - 1] || []).slice() }];
-    case 'event': return flat('事件', maps.flatMap(m => m.events));
+    case 'eventstatic': return flat('按幕数和人数筛选', candidatePools(rule,p).flatMap(pool => pool.max >= rule.from ? pool.items : []));
+    case 'event': return flat('原始事件队列', maps.flatMap(m => m.events));
     case 'elite': return flat('精英', maps.flatMap(m => m.elite));
     case 'enemy': return [{ label: '弱敌（开头几场）', items: uniq(maps.flatMap(m => m.weak)).sort(byName) }, { label: '普通敌人', items: uniq(maps.flatMap(m => m.normal)).sort(byName) }];
     case 'chest': {
@@ -224,6 +284,7 @@ function choiceGroups(rule, bound) {
 const choices = (rule, bound) => choiceGroups(rule, bound).flatMap(g => g.items);
 // 该版本是否有这类条件的数据（任一幕有候选即可）。
 function kindAvailable(kind, rule, bound) {
+  if (kind === 'eventstatic') return kindSupported(kind) && !!cat.data.event_rules;
   if (KINDS[kind].market) return !!cat.data.merchant;
   const acts = KINDS[kind].act ? [1, 2, 3] : [1];
   return acts.some(act => choices({ ...rule, kind, act, who: 0, tier: rule.tier || 'Common' }, bound).length > 0);
@@ -264,10 +325,19 @@ function issues(root) {
     }
     const k = KINDS[n.kind];
     if (bound && !k.personal) { add(n, '“同一人满足”组内只能放个人条件。'); return; }
+    if (n.kind === 'eventstatic' && !kindAvailable(n.kind,n,bound)) {
+      add(n, '当前版本没有事件前提数据。请切换版本，或手动改查原始事件队列。');
+      return;
+    }
     if (n.who > seats) add(n, '对应的席位已不在队伍中。');
     const max = k.max(n, S.party);
     if (n.from < 1 || n.to > max || n.from > n.to) add(n, `位置范围应在 1–${max} 之间。`);
     const list = choices(n, bound);
+    if (n.kind === 'eventstatic' && !list.includes(n.value)) {
+      const status = eventStatus(n.value,n.act,seats,cat.data.event_rules);
+      add(n, status.blocked ? name(n.value) + ' ' + status.tag + '，请更改目标或队伍。' : '该事件不在指定区域或位置内，请检查地图、幕数和起始位置。');
+      return;
+    }
     if (n.kind === 'shopcard' && cat.data.merchant && n.on_sale && n.from >= 6)
       add(n, '打折卡只会出现在第 1–5 栏。请修改范围或取消「只看打折卡」。');
     else if (!list.length && kindAvailable(n.kind, n, bound))
@@ -318,7 +388,8 @@ function describe(n, bound = false) {
     case 'map': return `第一幕为「${v}」`;
     case 'boss': return `${act}首领为「${v}」`;
     case 'ancient': return `${act}先古之民为「${v}」`;
-    case 'event': return `${act}事件队列${range}含「${v}」`;
+    case 'eventstatic': return `${act}事件候选${range}含「${v}」`;
+    case 'event': return `${act}原始事件队列${range}含「${v}」`;
     case 'elite': return `${act}${range}精英战含「${v}」`;
     case 'enemy': return `${act}${range}普通战含「${v}」`;
     case 'chest': return `${act}宝箱遗物含「${v}」`;
@@ -357,6 +428,7 @@ function seatMatch(r, s, i) {
     case 'boss': return a.bosses.includes(r.value) ? 1 : 0;
     case 'ancient': return a.ancient === r.value ? 1 : 0;
     case 'event': return inRange(a.events);
+    case 'eventstatic': return runRules(s) ? inRange(runEvents(s,r.act-1).filter(x=>x.rank).map(x=>x.id)) : 0;
     case 'elite': return inRange(a.elites);
     case 'enemy': return inRange(a.enemies);
     case 'chest': return (s.chests?.[r.act - 1] || []).includes(r.value) ? 1 : 0;
@@ -530,7 +602,7 @@ function renderParty() {
   const opts = openings().filter(x => x !== 'neows_bones').sort(byName);
   $('#choices').replaceChildren(...p.players.map((_, i) => h('label', { class: 'pick' }, h('span', { text: seatName(i) }),
     h('select', { value: opts.includes(p.picks[i]) ? p.picks[i] : '', onchange: e => { p.picks[i] = e.target.value; changed(); } },
-      h('option', { value: '', text: '不指定' }), opts.map(x => h('option', { value: x, text: name(x) }))))));
+      h('option', { value: '', text: '不指定' }), opts.map(x => h('option', { value: x, text: openingName(x) }))))));
   p.picks = p.picks.map(x => opts.includes(x) ? x : '');
   const chosen = p.picks.filter(Boolean).length;
   $('#capsuleNote').hidden = cat.detailed_rewards || !p.picks.some(pick => ['small_capsule', 'large_capsule'].includes(pick));
@@ -602,8 +674,9 @@ function renderLeaf(n, parent, bound) {
   const max = k.max(n, S.party);
   const seats = S.party.players.length;
   const kinds = Object.keys(KINDS).filter(x => !bound || KINDS[x].personal);
-  const kindOption = x => { const ok = x === n.kind || kindAvailable(x, n, bound); return h('option', { value: x, disabled: !ok, text: KINDS[x].label + (ok ? '' : '（此版本无数据）') }); };
+  const kindOption = x => { const ok = kindAvailable(x, n, bound); return h('option', { value: x, disabled: !ok && x !== n.kind, text: KINDS[x].label + (ok ? '' : '（此版本无数据）') }); };
   const set = (patch, reset) => {
+    const wasEvent = ['event','eventstatic'].includes(n.kind);
     Object.assign(n, patch);
     if (reset) {
       n.from = 1;
@@ -612,7 +685,8 @@ function renderLeaf(n, parent, bound) {
     normalizeLeaf(n, bound);
     if (reset && n.kind === 'card' && n.who === -1 && !choices(n, bound).length) n.who = 0;
     const list = choices(n, bound);
-    if (!list.includes(n.value)) n.value = (n.kind === 'opening' && list.includes('silken_tress')) ? 'silken_tress' : (n.kind === 'map' && list.includes('Overgrowth') ? 'Overgrowth' : list[0] || '');
+    const preserve = wasEvent && ['event','eventstatic'].includes(n.kind);
+    if (!preserve && !list.includes(n.value)) n.value = (n.kind === 'opening' && list.includes('silken_tress')) ? 'silken_tress' : (n.kind === 'map' && list.includes('Overgrowth') ? 'Overgrowth' : list[0] || '');
     changed();
   };
   const fields = [
@@ -623,7 +697,7 @@ function renderLeaf(n, parent, bound) {
       h('option', { value: '0', text: '任一人' }), h('option', { value: '-1', text: '全员' }),
       S.party.players.map((_, i) => h('option', { value: String(i + 1), text: seatName(i) }))) : null,
     k.act ? h('select', { class: 'act', 'aria-label': '幕', value: String(n.act), onchange: e => set({ act: int(e.target.value, 1) }, true) },
-      [1, 2, 3].map(a => { const ok = a === n.act || choices({ ...n, act: a }, bound).length > 0; return h('option', { value: String(a), disabled: !ok, text: `第 ${a} 幕` + (ok ? '' : '（无数据）') }); })) : null,
+      [1, 2, 3].map(a => { const ok = a === n.act || choices({ ...n, act: a, from:1 }, bound).length > 0; return h('option', { value: String(a), disabled: !ok, text: `第 ${a} 幕` + (ok ? '' : '（无数据）') }); })) : null,
     k.tier ? h('select', { class: 'tier', 'aria-label': '稀有度', value: n.tier, onchange: e => set({ tier: e.target.value }, true) },
       ['Common', 'Uncommon', 'Rare'].map(t => h('option', { value: t, text: TIER[t] }))) : null,
     h('button', { class: 'value' + (choices(n, bound).includes(n.value) ? '' : ' bad'), title: '选择目标', onclick: () => openPicker(n, bound) },
@@ -644,6 +718,8 @@ function renderLeaf(n, parent, bound) {
       n.kind === 'shopcard' ? h('label', {}, h('input', { type: 'checkbox', checked: !!n.on_sale,
         onchange: e => { n.on_sale = e.target.checked; changed(); } }), '只看打折卡') : null) : null,
     h('p', { class: 'desc', text: describe(n, bound) }),
+    !err && ['event','eventstatic'].includes(n.kind) ? h('p', { class: 'event-hint', text:
+      [eventHint(n, seats, cat.data.event_rules), n.kind === 'eventstatic' ? '已按幕数和人数筛选。进房时仍会检查队伍状态。' : '按原始顺序计数，包含可能被跳过的事件。'].filter(Boolean).join(' · ') }) : null,
     err ? h('p', { class: 'err', text: err }) : null);
 }
 function openPicker(n, bound) {
@@ -655,11 +731,22 @@ function openPicker(n, bound) {
     const parts = groups.map(g => {
       const items = g.items.filter(x => !q || name(x).toLowerCase().includes(q) || x.toLowerCase().includes(q));
       if (!items.length) return null;
-      return h('section', {}, h('h4', { text: `${g.label} · ${items.length}` }), h('div', { class: 'chips' }, items.map(x => h('button', {
-        class: 'chip' + (x === n.value ? ' on' : ''), title: x, onclick: () => { n.value = x; closeModal(); changed(); }
-      }, name(x)))));
+      return h('section', {}, h('h4', { text: `${g.label} · ${items.length}` }), h('div', { class: 'chips' }, items.map(x => {
+        const tag = n.kind === 'opening' ? openingTag(x) : eventHint({...n,value:x}, S.party.players.length, cat.data.event_rules);
+        return h('button', {
+          class: 'chip' + (x === n.value ? ' on' : ''), title: x, onclick: () => { n.value = x; closeModal(); changed(); }
+        }, name(x), tag ? h('small',{text:tag}) : null);
+      })));
     }).filter(Boolean);
-    list.replaceChildren(...(parts.length ? parts : [h('p', { class: 'empty', text: '没有匹配的选项。' })]));
+    let reason = '没有匹配的选项。';
+    if (!parts.length && q && n.kind === 'eventstatic') {
+      const other = uniq(regions(n.act).flatMap(m => cat.data.maps[m].events)).find(id => name(id).toLowerCase().includes(q) || id.toLowerCase().includes(q));
+      if (other) {
+        const info = eventStatus(other,n.act,S.party.players.length,cat.data.event_rules);
+        reason = name(other) + (info.blocked ? ' ' + info.tag + '。' : ' 不在所选地图或位置内。');
+      }
+    }
+    list.replaceChildren(...(parts.length ? parts : [h('p', { class: 'empty', text: reason })]));
   };
   input.addEventListener('input', draw);
   draw();
@@ -929,6 +1016,8 @@ function resultCard(r, ctx) {
   const match = highlights(ctx.tree, r);
   const acts = r.acts || [];
   const ev = r.compact ? { ok: true } : evaluateSafe(ctx.tree, r);
+  let event = false;
+  walk(ctx.tree, n => { if (['event','eventstatic'].includes(n.kind)) event = true; });
   return h('article', { class: 'result' },
     h('div', { class: 'rhead' },
       h('button', { class: 'seed', title: '复制种子', text: r.seed, onclick: () => copy(r.seed, `已复制 ${r.seed}`) }),
@@ -936,20 +1025,21 @@ function resultCard(r, ctx) {
       h('div', { class: 'row' },
         saveButton(r, ctx.party),
         h('button', { class: 'text', text: '详情', onclick: () => openDetail(r, ctx) }))),
+    event ? h('p', {class:'event-hint', text:'事件按队列筛选，实际触发需满足进房前提。可在详情查看。'}) : null,
     h('div', { class: 'acts' }, acts.map((a, i) => h('div', {},
       h('small', { class: match('map', a.map, i) ? 'hit' : '', text: `第 ${i + 1} 幕 · ${name(a.map)}` }),
       h('span', {}, mark(a.bosses.map(name).join(' / '), a.bosses.some(b => match('boss', b, i)))),
       i ? h('em', {}, mark(name(a.ancient), match('ancient', a.ancient, i))) : null))),
     h('div', { class: 'seats' }, r.players.map((p, i) => h('div', { class: 'seatline' },
       h('span', { class: 'badge', text: `P${i + 1}` }), h('b', { text: name(p.hero) }),
-      openingList(p, i, match, false)))));
+      openingList(p, i, match, false, r.version)))));
 }
-function openingList(p, i, match, full) {
+function openingList(p, i, match, full, version) {
   const eggs = p.capsule || [];
   const badge = (type, id, label, cls = '') => h('span', {
     class: 'relic' + cls + (match(type, id, i) ? ' hit' : ''), text: label
   });
-  const picks = p.offer.map((o, k) => badge('opening', o, name(o) + (p.pick === o ? ' ✓' : ''),
+  const picks = p.offer.map((o, k) => badge('opening', o, openingName(o,version) + (p.pick === o ? ' ✓' : ''),
     (k === 2 ? ' cost' : '') + (p.pick === o ? ' picked' : '')));
   const chosen = ['small_capsule', 'large_capsule'].includes(p.pick);
   const extras = eggs.length && (full || chosen || eggs.some(x => match('capsule', x, i))) ?
@@ -1052,6 +1142,14 @@ function detailView(r, ctx) {
 function list(items, match, kind, index, tier) {
   return h('ol', { class: 'seq' }, items.map((x, k) => h('li', { class: match(kind, x, index, k + 1, tier) ? 'hit' : '', title: x }, h('span', { text: name(x) }))));
 }
+function eventPreview(r, i, match) {
+  const candidates = !!runRules(r);
+  const top = runEvents(r,i).filter(x => x.rank).slice(0,5);
+  return [h('dt',{text:candidates ? '候选前 5' : '原始前 5'}), h('dd',{},top.map(x => {
+    const hit = match('event',x.id,i,x.raw) || (candidates && match('eventstatic',x.id,i,x.rank));
+    return h('span',{class:'pill' + (hit ? ' hit' : ''), text:name(x.id) + (x.note ? ' *' : ''),title:x.note || null});
+  })), candidates && top.some(x=>x.note) ? [h('dt',{text:'*'}),h('dd',{text:'有额外前提，详见地图与战斗。'})] : null];
+}
 function overviewTab(r, match) {
   return h('div', { class: 'grid' },
     r.acts.map((a, i) => h('section', { class: 'card' },
@@ -1060,10 +1158,10 @@ function overviewTab(r, match) {
         h('dt', { text: '首领' }), h('dd', {}, a.bosses.map((b, k) => h('span', { class: 'pill' + (match('boss', b, i) ? ' hit' : ''), text: (a.bosses.length > 1 ? (k ? '第二首领 ' : '第一首领 ') : '') + name(b) }))),
         h('dt', { text: '先古' }), h('dd', {}, h('span', { class: 'pill' + (match('ancient', a.ancient, i) ? ' hit' : ''), text: name(a.ancient) })),
         h('dt', { text: '宝箱' }), h('dd', {}, (r.chests?.[i] || []).map(c => h('span', { class: 'pill' + (match('chest', c, i) ? ' hit' : ''), text: name(c) }))),
-        h('dt', { text: '事件前 5' }), h('dd', { text: a.events.slice(0, 5).map(name).join('、') })))),
+        eventPreview(r,i,match)))),
     h('section', { class: 'card span' }, h('h4', { text: '开局三选一' }),
       r.players.map((p, i) => h('div', { class: 'seatline' }, h('span', { class: 'badge', text: `P${i + 1}` }), h('b', { text: name(p.hero) }),
-        openingList(p, i, match, true)))));
+        openingList(p, i, match, true,r.version)))));
 }
 function merchantView(r, match) {
   const after = r.players[0].merchant.after;
@@ -1104,7 +1202,7 @@ function playerTab(r, i, match) {
     list((p.bags?.[t] || []).slice(0, n), match, 'relic', i, t), (p.bags?.[t]?.length || 0) > n ? h('button', { class: 'text', text: '显示全部', onclick: e => { e.currentTarget.parentElement.querySelector('ol').replaceWith(list(p.bags[t], match, 'relic', i, t)); e.currentTarget.remove(); } }) : null);
   return h('div', { class: 'grid' },
     h('section', { class: 'card' }, h('h4', { text: '开局三选一' }),
-      h('div', { class: 'offer col' }, p.offer.map((o, k) => h('span', { class: 'relic' + (k === 2 ? ' cost' : '') + (match('opening', o, i) ? ' hit' : '') + (p.pick === o ? ' picked' : ''), text: `${name(o)}${k === 2 ? ' · 代价' : ''}${p.pick === o ? ' · 已领取' : ''}` }))),
+      h('div', { class: 'offer col' }, p.offer.map((o, k) => h('span', { class: 'relic' + (k === 2 ? ' cost' : '') + (match('opening', o, i) ? ' hit' : '') + (p.pick === o ? ' picked' : ''), text: `${openingName(o,r.version)}${k === 2 ? ' · 代价' : ''}${p.pick === o ? ' · 已领取' : ''}` }))),
       p.capsule?.length ? h('p', { class: 'capsule-list' }, h('small', { text: chosen ? '扭蛋开出' : '扭蛋预览' }),
         p.capsule.map(id => h('span', { class: 'relic' + (match('capsule', id, i) ? ' hit' : ''), text: name(id) }))) : null,
       chosen ? h('p', { class: 'hint', text: p.capsule?.length ? '战斗奖励已计入扭蛋效果。下方展示初始遗物袋。' :
@@ -1116,13 +1214,29 @@ function playerTab(r, i, match) {
       h('details', {}, h('summary', { text: `全部 ${p.bags?.Shop?.length || 0} 项` }), list(p.bags?.Shop || [], match, 'shop', i))),
     bag('Common', 8), bag('Uncommon', 8), bag('Rare', 8));
 }
+function eventQueue(r, i, match) {
+  const items = r.acts[i].events;
+  if (!runRules(r)) return h('details', {}, h('summary', { text: `原始事件队列 ${items.length} 个` }), list(items,match,'event',i),
+    h('p',{class:'hint', text:'原始队列未筛选触发前提，实际遇到的事件可能跳位。'}));
+  const rows = runEvents(r,i);
+  const selected = rows.filter(x=>x.rank).length;
+  return h('details', {class:'event-queue'},
+    h('summary', {text:`事件候选 ${selected} 个 · 原始 ${items.length} 个`}),
+    h('p', {class:'hint',text:'候选只排除了幕数和人数不符的事件。队伍状态、当前楼层等仍可能使事件跳过，顺序不对应问号房编号。'}),
+    h('ol',{},rows.map(x=>{
+      const hit = match('event',x.id,i,x.raw) || (x.rank && match('eventstatic',x.id,i,x.rank));
+      const note = [x.tag,x.note].filter(Boolean).join(' · ');
+      return h('li',{class:(hit ? 'hit ' : '') + (x.rank ? '' : 'skipped')},
+        h('small',{text:(x.rank ? '候选 ' + x.rank : '跳过') + ' · 原 ' + x.raw}),
+        h('span',{},name(x.id),note ? h('small',{text:note}) : null));
+    })));
+}
 function mapTab(r, match) {
   return h('div', { class: 'grid' }, r.acts.map((a, i) => h('section', { class: 'card' },
     h('h4', { class: match('map', a.map, i) ? 'hit' : '', text: `第 ${i + 1} 幕 · ${name(a.map)}` }),
     h('details', { open: true }, h('summary', { text: `普通战 ${a.enemies.length} 场` }), list(a.enemies, match, 'enemy', i)),
     h('details', {}, h('summary', { text: `精英战 ${a.elites.length} 场` }), list(a.elites, match, 'elite', i)),
-    h('details', {}, h('summary', { text: `事件队列 ${a.events.length} 个` }), list(a.events, match, 'event', i),
-      h('p', { class: 'hint', text: '事件队列是抽取顺序，不保证对应第几个问号房间。' })))));
+    eventQueue(r,i,match))));
 }
 function whyTab(r, tree) {
   const res = evaluateSafe(tree, r);
@@ -1130,7 +1244,10 @@ function whyTab(r, tree) {
   const node = (n, e, bound) => {
     const seat = i => seatName(i, { players: r.players.map(p => p.hero) });
     const seats = !bound && e.seats?.length ? ` · ${e.seats.map(seat).join('、')}` : '';
-    const pos = e.pos && KINDS[n.kind]?.max(n, { players: r.players }) > 1 ? ` · 位于第 ${e.pos} ${KINDS[n.kind].unit || '位'}` : '';
+    let pos = e.pos && KINDS[n.kind]?.max(n, { players: r.players }) > 1 ? ` · 位于第 ${e.pos} ${KINDS[n.kind].unit || '位'}` : '';
+    if (e.pos && n.kind === 'eventstatic') pos += ' · 原始第 ' + (r.acts[n.act-1].events.indexOf(n.value)+1) + ' 位';
+    const note = eventHint(n,r.players.length,runRules(r));
+    if (note) pos += ' · ' + note;
     return h('li', { class: e.ok ? 'ok' : 'no' },
       h('span', { class: 'mark', text: e.ok ? '✓' : '✗' }),
       h('span', { text: describe(n, bound) }), h('small', { text: seats + pos }),
@@ -1448,7 +1565,10 @@ function notes() {
     '此版本支持药水是否掉落。扭蛋开出的额外遗物效果尚未模拟，领取后的奖励可能有偏差。';
   const shop = '第三栏遗物按实际访问次数预测，包含问号房开出的商店。' + (cat.data.merchant ?
     '首店库存按进店前连续 0–3 场普通战计算，不计额外折扣和补货。' : '此版本未提供首店其他商品和价格。');
-  return [['规则版本', `${versionText(S.version)}。不同版本的结果不能互相套用。`], ['开局与奖励', details], ['商店', shop], ...NOTES];
+  const events = cat.data.event_rules ?
+    '事件候选按幕数和人数跳过禁项。原始队列保留全部位置。进房时的金币、生命等仍会改变顺序。' :
+    '仅展示原始抽取顺序，不保证对应第几个问号房间。';
+  return [['规则版本', `${versionText(S.version)}。不同版本的结果不能互相套用。`], ['开局与奖励', details], ['商店', shop], ['事件队列',events], ...NOTES];
 }
 async function fetchCatalog(version) {
   const res = await fetch(version ? `/api/catalog?version=${encodeURIComponent(version)}` : '/api/catalog');
@@ -1765,7 +1885,7 @@ async function boot() {
   setPage(PAGES[hash] ? hash : 'search');
 }
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { leaf, group, evaluate, highlights, serialize, normalizeSeed, parseInstall };
+  module.exports = { leaf, group, evaluate, highlights, serialize, normalizeSeed, parseInstall, eventRows, applyCatalog };
 } else {
   boot();
 }

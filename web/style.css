@@ -349,6 +349,14 @@ dialog > .heading h2 { font-size: 16px; }
 .chips { display: flex; flex-wrap: wrap; gap: .35rem; }
 .chip { font-size: 13px; padding: .3em .7em; border-radius: 8px; border-color: var(--line); }
 .chip.on { background: var(--gold); color: #1a1408; border-color: var(--gold); font-weight: 600; }
+.chip small, .event-queue span small { display: block; font-size: .78rem; margin-top: .2rem; color: var(--amber); white-space: normal; }
+.chip.on small { color: inherit; }
+.event-hint { font-size: .79rem; line-height: 1.55; color: var(--amber); margin: .35rem 0 0; }
+.event-queue ol { list-style: none; margin: .6rem 0 0; padding: 0; }
+.event-queue li { display: grid; grid-template-columns: 7rem 1fr; gap: .5rem; padding: .4rem .3rem; border-top: 1px solid var(--line); font-size: .84rem; }
+.event-queue li.hit { background: rgba(231,192,122,.13); }
+.event-queue .skipped, .event-queue .skipped small { color: var(--dim); }
+.event-queue .skipped.hit { color: var(--amber); }
 .form { display: flex; flex-direction: column; gap: .8rem; }
 .form label { display: flex; flex-direction: column; gap: .35rem; }
 .form input { width: 100%; }
