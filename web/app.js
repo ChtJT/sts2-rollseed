@@ -757,10 +757,11 @@ function openPicker(n, bound) {
 
 /* ───────── 状态变化与持久化 ───────── */
 function sameQuery(run) {
-  return !!run && JSON.stringify(run.query.party) === JSON.stringify(partyBody())
-    && JSON.stringify(run.query.filter) === JSON.stringify(serialize(S.tree));
+  return !!run && SpireTasks.canonical(run.query.party) === SpireTasks.canonical(partyBody())
+    && SpireTasks.canonical(run.query.filter) === SpireTasks.canonical(serialize(S.tree));
 }
 function changed(partyChanged) {
+  cancelCountdown(true);
   S.party.version = S.version;
   if (partyChanged) walk(S.tree, (n, d, bound) => { if (!GROUPS[n.kind]) normalizeLeaf(n, bound); });
   renderParty();
@@ -810,6 +811,227 @@ function loadDraft() {
   } catch { /* 忽略损坏的草稿 */ }
 }
 
+/* ───────── 刷新恢复 ───────── */
+let tasks=null, recovering=false, pendingTimer=0, taskChannel=null;
+const autoBudget=run=>run?.session.autoMs && run.session.autoMs-run.session.elapsed;
+function isCurrent(t) {
+  return t && t.app===cat.server_version && meta.versions.some(v=>v.version===t.version &&
+    !unavailable(v) && String(v.build||'')===String(t.build||''));
+}
+function compatible(t) {
+  if (!isCurrent(t) || t.version!==S.version) return false;
+  const {party,filter,limit,budget,workers,compact}=t.query;
+  const before={party:S.party,tree:S.tree};
+  try {
+    const p=sanitizeParty(party);
+    if (!p || SpireTasks.canonical(p)!==SpireTasks.canonical(party) ||
+        !Object.hasOwn(GROUPS,filter.kind) || compact!==!!(cat.service && cat.compact_search) ||
+        limit>(cat.service?.max_results||200) || budget>(cat.service?.max_budget||100000000) ||
+        workers>(cat.service?0:cat.workers||1) || (t.round.autoMs && !cat.service?.auto_ms)) return false;
+    S.party=p; S.tree=filter;
+    if (p.picks.some(id=>id && !openings(p).includes(id))) return false;
+    walk(filter,n=>{
+      if (!Object.hasOwn(KINDS,n.kind) && !Object.hasOwn(GROUPS,n.kind)) throw new Error();
+    });
+    return SpireTasks.canonical(serialize(filter))===SpireTasks.canonical(filter) && issues(filter).size===0;
+  } catch { return false; }
+  finally { Object.assign(S,before); }
+}
+function checkDraft(t) {
+  const {limit,budget,workers,auto}=S.settings;
+  return sameQuery(t) && workers===t.query.workers && !!auto===!!t.round.autoMs &&
+    SpireTasks.key({...t.query,party:partyBody(),filter:serialize(S.tree),limit,budget})===t.queryKey;
+}
+function readTask(t) {
+  const run=SpireTasks.hydrate(t,cat.service);
+  if (run.status==='interrupted' && (run.session.found===t.query.limit ||
+      (!run.session.autoMs && run.session.scanned>=run.session.budget))) run.status='done';
+  run.busy=tasks.busy(t.taskId);
+  return run;
+}
+function checkpoint(run,force=false) {
+  if (!tasks || run.lost || !run.origin || !run.next || run.detached) return;
+  if (!force && performance.now()-run.written<2000) return;
+  run.written=performance.now();
+  const storage=tasks.save(SpireTasks.capture(run,cat.server_version,versionInfo(run.version).build||''));
+  run.storageHint=storage.session<0 ? (storage.recent<0 ? '浏览器存储不可用，刷新会丢失进度。' :
+    '无法保存标签页状态。刷新后请从最近搜索载入。') : storage.session===2 ?
+    '存储空间不足，仅保存断点和计数。请及时复制种子。' : storage.session===1 ?
+    '存储空间不足，仅保存种子和断点。恢复后可重新读取详情。' : storage.recent<0 ?
+    '仅在此标签页保存，关闭页面将无法恢复。' : '';
+}
+function forgetTask(id) {
+  if (controller || tasks.busy(id)) return;
+  if (S.run?.taskId===id) { cancelCountdown(); S.run=null; }
+  tasks.remove(id);
+  if (S.page==='saved') renderLibrary(); else renderOutput();
+  updateActions();
+}
+function restoreBanner(run) {
+  const panel=h('div',{class:'restore',id:'restore',role:'status',hidden:true});
+  if (!run.restored || run.dismissed || run.status==='running' ||
+      (run.status==='done' && !run.trimmed && !run.busy)) return panel;
+  const line=h('div',{class:'row'});
+  const text=run.busy?'另一个标签页正在执行这次搜索。':run.countdown?
+    run.countdown+' 秒后从 '+run.next+' 继续。':run.session.autoMs && autoBudget(run)<5000 ?
+    '本轮时间已用完。':run.status==='done'?'已恢复上次结果。':run.status==='error'?'上次搜索遇到错误。':
+    run.status==='interrupted'?'上次搜索因页面关闭或刷新中断。':run.stopReason==='estimate'?
+    '预计用时超过 10 分钟，已暂停。':'上次搜索已停止。';
+  panel.hidden=false;
+  panel.append(h('div',{},h('b',{text:'已恢复 '+fmt(run.results.length)+' 个种子'}),h('span',{text:text})));
+  if (run.trimmed) panel.append(h('small',{text:run.results.length<run.found?
+    '只保留了部分种子，累计扫描和命中数已保留。':'部分详情需重新分析。'}));
+  if (run.busy) {
+    line.append(h('button',{text:'另存为新搜索',onclick:()=>startSearch(true,false,'fork')}));
+  } else if (run.status!=='done') {
+    line.append(h('button',{class:'primary',id:'restoreContinue',text:run.countdown?'立即继续':
+      run.session.autoMs && autoBudget(run)<5000?'开始新一轮':'从断点继续',onclick:()=>startSearch(true)}));
+  }
+  line.append(h('button',{id:'restoreCancel',text:run.countdown?'取消':'只看结果',onclick:()=>{
+    if (run.countdown) cancelCountdown(true);
+    else { run.dismissed=true; panel.hidden=true; }
+  }}));
+  if (!run.busy && !run.countdown) line.append(h('button',{class:'text',text:'丢弃',onclick:()=>forgetTask(run.taskId)}));
+  panel.append(line);
+  return panel;
+}
+function cancelCountdown(persist=false) {
+  clearTimeout(pendingTimer);
+  const r=S.run;
+  if (!r?.countdown) return;
+  r.countdown=0;
+  if (persist) {
+    r.status='stopped'; r.stopReason='user';
+    // Cancelling a pending resume only modifies this tab. Another tab
+    // may have claimed the checkpoint in the meantime.
+    if (!tasks.busy(r.taskId) && !(tasks.latest(r.taskId)?.rev>r.rev)) checkpoint(r,true);
+  }
+  $('#restore')?.replaceWith(restoreBanner(r));
+  updateProgress();
+}
+function scheduleTask(t) {
+  const r=S.run;
+  if (r?.status!=='interrupted' || S.page!=='search' || !S.settings.auto ||
+      autoBudget(r)<5000 || !tasks.available(t,performance.getEntriesByType('navigation')[0]?.type,!document.hidden)) return;
+  r.countdown=2;
+  const step=()=>{
+    if (!r.countdown || r!==S.run || S.page!=='search' || controller || document.hidden ||
+        !checkDraft(t) || tasks.busy(t.taskId)) return cancelCountdown(true);
+    $('#restore')?.replaceWith(restoreBanner(r));
+    pendingTimer=setTimeout(()=>{
+      if (r.countdown===1) {
+        if (document.hidden || S.run!==r || !checkDraft(t) || tasks.busy(t.taskId)) return cancelCountdown(true);
+        startSearch(true,false,'auto');
+      } else { r.countdown--; step(); }
+    },r.countdown===2 ? 1000 : 1260+Math.random()*280);
+  };
+  step();
+}
+async function loadTask(record,resume=false) {
+  if (!tasks || controller || recovering) return;
+  const t=SpireTasks.newer(record,tasks.latest(record.taskId));
+  if (t.version!==S.version && !await switchVersion(t.version,{quiet:true})) return;
+  if (!compatible(t)) return toast('这次搜索的版本或条件已不可用，请重新筛选。',true);
+  cancelCountdown();
+  S.party=clone(t.query.party); S.tree=clone(t.query.filter);
+  S.run=readTask(t);
+  $('#limit').value=t.query.limit; $('#budget').value=t.query.budget;
+  $('#workers').value=t.query.workers; $('#start').value='';
+  $('#autoSearch').checked=!!t.round.autoMs;
+  readSettings(); changed(false); setPage('search');
+  if (!S.run.busy) tasks.save(t);
+  if (resume && !S.run.busy) startSearch(true);
+  else revealOutput();
+}
+function recentTasks() {
+  const list=h('aside',{class:'recent',hidden:true});
+  if (!tasks) return list;
+  const all=tasks.list().filter(t=>S.page==='saved'||t.taskId!==S.run?.taskId);
+  if (!all.length) return list;
+  list.hidden=false;
+  list.append(h('h3',{text:'最近搜索'}),h('small',{text:'仅保存在这个浏览器，最多保留 3 次。'}));
+  for (const t of all) {
+    const same=t.version===S.version;
+    const usable=same?compatible(t):isCurrent(t);
+    const active=tasks.busy(t.taskId), {party,filter}=t.query;
+    const ago=Math.max(0,Math.floor((Date.now()-t.updatedAt)/60000));
+    const when=ago<1?'刚刚':ago<60?ago+' 分钟前':new Date(t.updatedAt).toLocaleDateString('zh-CN');
+    let n=filter;
+    while(n.children) n=n.children[0];
+    const label=!usable?'该版本或条件已不可用':active?'另一标签页进行中':!same?'规则版本不同':
+      !sameQuery(t)?'条件与当前不同':t.status==='done'?'已完成':'可从断点继续';
+    list.append(h('article',{},
+      h('div',{},h('b',{text:'v'+t.version+' · '+party.players.map(name).join(' / ')+' · 进阶 '+party.ascension}),
+        h('small',{text:(KINDS[n.kind]?.label||'条件')+' · '+name(n.value)+' · 命中 '+fmt(t.cursor.found)+' / 已扫 '+fmt(t.cursor.scanned)}),
+        h('small',{text:label+' · '+when})),
+      h('div',{class:'row'},
+        usable?h('button',{text:same?'载入结果':'切换并恢复',onclick:()=>loadTask(t)}):null,
+        usable && same && t.status!=='done'?h('button',{disabled:active,text:'继续',onclick:()=>loadTask(t,true)}):null,
+        h('button',{class:'text',disabled:active,text:'删除',onclick:()=>forgetTask(t.taskId)}))));
+  }
+  return list;
+}
+function taskChanged() {
+  if (!tasks || controller || recovering) return;
+  const run=S.run;
+  if (run && (run.restored || tasks.busy(run.taskId))) {
+    run.busy=tasks.busy(run.taskId);
+    if (run.busy) cancelCountdown();
+    $('#restore')?.replaceWith(restoreBanner(run));
+    updateActions();
+  }
+  const list=$(S.page==='saved'?'#library .recent':'#output .recent');
+  if (list && !list.contains(document.activeElement)) list.replaceWith(recentTasks());
+}
+function setupTasks() {
+  if (location.hash==='#norestore' || store.get('flags',{})?.restore===false) return;
+  let local,session,locks;
+  try { local=localStorage; } catch {}
+  try { session=sessionStorage; } catch {}
+  try { locks=navigator.locks; } catch {}
+  try {
+    taskChannel=new BroadcastChannel('spirelens.tasks');
+    taskChannel.onmessage=taskChanged;
+  } catch {}
+  tasks=SpireTasks.store({local,session,locks,notify:id=>taskChannel?.postMessage(id)});
+  window.addEventListener('storage',e=>{
+    if (e.key===SpireTasks.listKey || e.key?.startsWith(SpireTasks.prefix)) taskChanged();
+  });
+  window.addEventListener('pageshow',e=>{
+    if (e.persisted) {
+      cancelCountdown();
+      if (S.run?.detached) { S.run.detached=false; S.run.restored=true; S.run.status='interrupted'; }
+      if (S.page==='search') renderOutput();
+      taskChanged();
+    }
+  });
+  document.addEventListener('visibilitychange',()=>{
+    if (!document.hidden) return taskChanged();
+    cancelCountdown(true);
+    if (controller && S.run) { SpireSearch.tick(S.run.session); S.run.refresh?.([],true); }
+  });
+  for (const event of ['input','change','click']) $('#controls').addEventListener(event,()=>cancelCountdown(true),true);
+  // A killed tab may miss both the unload and the storage event.
+  setInterval(()=>{
+    if (!document.hidden && (S.run?.busy || $('.recent button:disabled'))) taskChanged();
+  },5000);
+}
+function restoreTab() {
+  if (!tasks) return;
+  const t=tasks.current();
+  if (tasks.damaged()) toast('旧断点无效，已清除。',true);
+  if (!t) return;
+  if (!isCurrent(t) || (t.version===S.version && !compatible(t))) {
+    tasks.clear();
+    toast('上次搜索使用的版本或条件已失效，请重新筛选。',true);
+    return;
+  }
+  if (t.version!==S.version || !checkDraft(t)) return;
+  S.run=readTask(t);
+  if (S.page==='search') renderOutput();
+  updateActions();
+  scheduleTask(t);
+}
 /* ───────── 搜索 ───────── */
 function readSettings() {
   const st = S.settings;
@@ -833,8 +1055,9 @@ function blocking() {
   if (problems.size) return [...problems.values()][0];
   return '';
 }
-async function startSearch(resume, fresh = false) {
-  if (controller || S.switching || S.inspecting) return;
+async function startSearch(resume, fresh = false, mode = '') {
+  if (controller || recovering || S.switching || S.inspecting) return;
+  cancelCountdown();
   if (resume && !sameQuery(S.run)) return toast('条件或队伍已改变，请重新开始筛选。', true);
   readSettings();
   const bad = blocking();
@@ -845,21 +1068,65 @@ async function startSearch(resume, fresh = false) {
   const query = { party: partyBody(), filter: serialize(S.tree), start, limit: S.settings.limit, budget: S.settings.budget, workers: S.settings.workers };
   if (cat.service && cat.compact_search) query.compact = true;
   if (fresh && cat.seed_cache) query.fresh = true;
-  const prev = resume ? S.run : null;
+  let prev = resume ? S.run : null;
+  const id=prev && mode!=='fork'?prev.taskId:SpireTasks.uuid();
+  recovering=true;
+  updateActions();
+  let acquired=false;
+  try {
+    if (tasks) {
+      acquired=await tasks.acquire(id,()=>{
+        if (S.run?.taskId===id) { S.run.lost=true; stopSearch(); }
+      },mode==='auto');
+      if (!acquired) {
+        if (prev) { prev.busy=true; prev.restored=true; renderOutput(); }
+        return toast('另一个标签页正在执行这次搜索。',true);
+      }
+      const latest=prev && tasks.latest(id);
+      if (latest && latest.rev>prev.rev) {
+        if (!compatible(latest) || !sameQuery(latest)) return toast('另一标签页已更新条件，请重新载入。',true);
+        prev=S.run=readTask(latest);
+        renderOutput();
+        if (latest.status==='done' || mode==='auto') return toast('已载入另一标签页保存的进度。');
+      }
+      if (mode==='auto' && (document.hidden || S.page!=='search' || !tasks.markAuto())) return;
+      if (!prev) tasks.clear();
+    }
+    const continuing=prev && prev.restored && ['interrupted','stopped'].includes(prev.status) &&
+      prev.session.found<prev.session.limit && (prev.session.autoMs ? autoBudget(prev)>=5000 :
+        prev.session.scanned<prev.session.budget) && !['timeout','estimate','cpu_slice','wall_slice'].includes(prev.stopReason) &&
+      query.limit===prev.query.limit && query.budget===prev.query.budget && S.settings.auto===!!prev.session.autoMs;
+    if (prev) {
+      query.start=prev.next;
+      if (prev.query.fresh && cat.seed_cache) query.fresh=true;
+    }
+    recovering=false;
+    await scanFrom(query,prev,id,continuing);
+  } finally {
+    recovering=false;
+    if (acquired) tasks.release();
+    updateActions();
+  }
+}
+async function scanFrom(query,prev,id,continuing) {
+  const start=query.start;
   S.run = {
+    taskId:id, createdAt:prev?.createdAt||Date.now(), rev:prev?.rev||0,
     query, version: S.version, tree: clone(S.tree), party: clone(S.party),
-    results: prev ? prev.results : [], base: prev ? { scanned: prev.scanned, found: prev.found, cached:prev.cached, ms: prev.ms } : { scanned: 0, found: 0, cached:0, ms: 0 },
+    results: prev ? prev.results : [], base: continuing?prev.base:prev ? { scanned: prev.scanned, found: prev.found, cached:prev.cached, ms: prev.ms } : { scanned: 0, found: 0, cached:0, ms: 0 },
     cached: prev?.cached || 0,
     origin: prev ? prev.origin : '', start, next: start, scanned: prev ? prev.scanned : 0, found: prev ? prev.found : 0, ms: prev ? prev.ms : 0,
-    session: SpireSearch.create(query, cat.service, S.settings.auto),
-    status: 'running', message: '', rounds: prev ? prev.rounds + 1 : 1
+    session: continuing?prev.session:SpireSearch.create(query, cat.service, S.settings.auto),
+    status: 'running', message: '', rounds: continuing ? prev.rounds : prev ? prev.rounds + 1 : 1
   };
   const run = S.run, ses = run.session;
   const active = new AbortController();
+  const known=new Set(run.results.map(r=>r.seed));
   controller = active;
   renderOutput(); updateActions();
   revealOutput();
-  const refresh = (rows = []) => {
+  const refresh = run.refresh = (rows = [], force=false) => {
+    if (run.detached) return;
     run.origin ||= ses.start;
     run.next = ses.next;
     run.scanned = run.base.scanned + ses.scanned;
@@ -868,16 +1135,22 @@ async function startSearch(resume, fresh = false) {
     run.ms = run.base.ms + ses.elapsed;
     if (rows.length) {
       const list = $('#results');
-      for (const r of rows) { run.results.push(r); if (list) list.append(resultCard(r, run)); }
+      for (const r of rows) {
+        if (known.has(r.seed)) continue;
+        known.add(r.seed);
+        run.results.push(r);
+        if (list) list.append(resultCard(r, run));
+      }
       $('#noResults')?.remove();
     }
+    checkpoint(run,force || !!rows.length || run.status!=='running');
     updateProgress();
   };
   const timer = ses.autoMs && setTimeout(() => {
     ses.reason = 'timeout';
     if (ses.scanned && ses.found === ses.cached) ses.tier = 'gpu_reserved';
     active.abort();
-  }, ses.autoMs);
+  }, Math.max(0,ses.autoMs-ses.elapsed));
   const ticker = setInterval(() => { SpireSearch.tick(ses); refresh(); }, 1000);
   try {
     await SpireSearch.execute(query, ses, {
@@ -885,8 +1158,10 @@ async function startSearch(resume, fresh = false) {
     });
     run.status = ['limit','budget'].includes(ses.reason) ? 'done' : 'stopped';
   } catch (e) {
+    if (run.detached) return;
     if (e.name === 'AbortError') {
       run.status = 'stopped';
+      run.stopReason=ses.reason||'user';
       run.message = run.next ? '已停止，可从断点继续搜索。' : '已停止。';
     } else {
       run.status = ses.scanned ? 'stopped' : 'error';
@@ -896,6 +1171,9 @@ async function startSearch(resume, fresh = false) {
   } finally {
     clearTimeout(timer);
     clearInterval(ticker);
+    controller = null;
+    delete run.refresh;
+    if (run.detached) return;
     SpireSearch.tick(ses);
     ses.waiting = '';
     const reasons = {
@@ -905,7 +1183,6 @@ async function startSearch(resume, fresh = false) {
       wall_slice: '本段已到时间上限，可从断点继续。'
     };
     if (reasons[ses.reason]) run.message = reasons[ses.reason];
-    controller = null;
     if ($('#noResults')) $('#noResults').textContent = run.status === 'error' ? '请求未完成，请检查上方提示。' :
       '本次扫描范围内没有命中。可放宽条件或继续搜索。';
     refresh(); updateActions();
@@ -922,16 +1199,27 @@ function etaText(ms) {
   return '超过 30 天';
 }
 function stopSearch() { controller?.abort(); }
+function leavingPage() {
+  cancelCountdown(true);
+  const r=S.run;
+  if (!controller || !r || r.detached) return;
+  SpireSearch.tick(r.session);
+  r.status='interrupted'; r.stopReason='unload';
+  r.refresh?.([],true);
+  r.detached=true;
+  stopSearch();
+  tasks?.release();
+}
 
 /* ───────── 输出区 ───────── */
 function renderOutput() {
   const out = $('#output');
   if (S.page === 'inspect') return out.replaceChildren(inspectView());
   const run = S.run;
-  if (!run) return out.replaceChildren(emptyState());
+  if (!run) return out.replaceChildren(recentTasks(),emptyState());
   const list = h('div', { id: 'results', class: 'results' }, run.results.map(r => resultCard(r, run)));
-  out.replaceChildren(progressPanel(run), list);
-  if (!run.results.length) out.append(h('p', { id: 'noResults', class: 'empty', text: run.status === 'running' ? '正在扫描，命中的种子会实时出现在这里。' : '本次扫描范围内没有命中。可放宽条件或继续搜索。' }));
+  out.replaceChildren(restoreBanner(run),progressPanel(run), list);
+  if (!run.results.length) out.append(h('p', { id: 'noResults', class: 'empty', text: run.status === 'running' ? '正在扫描，命中的种子会实时出现在这里。' : run.found ? '存储空间不足，未保留之前的种子列表。可从断点继续搜索。' : '本次扫描范围内没有命中。可放宽条件或继续搜索。' }));
   updateProgress();
 }
 function emptyState() {
@@ -960,6 +1248,7 @@ function progressPanel(run) {
       stat('已扫描', 'pScanned'), stat('命中', 'pFound'), stat('速度', 'pSpeed'), stat('用时', 'pTime'), stat('起点', 'pStart'), stat('断点', 'pNext')),
     h('p', { id: 'pEstimate', hidden:true }),
     h('p', { id: 'pCache', class:'hint', hidden:true }),
+    h('p', { id:'pStorage', class:'hint', hidden:true }),
     h('p', { id: 'tierNotice', role:'status', hidden:true }));
 }
 const stat = (t, id) => h('div', {}, h('dt', { text: t }), h('dd', { id }));
@@ -970,7 +1259,7 @@ function updateProgress() {
   const ratio = Math.max(ses.autoMs ? ses.elapsed / ses.autoMs : ses.scanned / ses.budget, ses.found / ses.limit);
   $('#pBar').style.setProperty('width', `${clamp(ratio * 100, run.status === 'running' ? 1.5 : 0, 100)}%`);
   $('#progress').dataset.status = run.status;
-  const label = { running: '正在搜索…', done: '搜索完成', stopped: '已暂停', error: '搜索失败' }[run.status];
+  const label = { running: '正在搜索…', done: '搜索完成', interrupted:'已中断', stopped: '已暂停', error: '搜索失败' }[run.status];
   $('#pStatus').textContent = label + (run.rounds > 1 ? ` · 第 ${run.rounds} 轮` : '');
   const range = ses.autoMs ? `自动续搜 · 第 ${Math.max(1,ses.slices)} 段` : `上限 ${wan(ses.budget)}`;
   $('#pMsg').textContent = ses.waiting || run.message || (run.status === 'running' ? `本轮目标 ${ses.limit} 个 · ${range}` : '');
@@ -999,20 +1288,22 @@ function updateProgress() {
   cacheNote.hidden = !run.cached;
   cacheNote.textContent = run.cached ? `种子池复用 ${run.cached} 个，本次扫描新找到 ${run.found-run.cached} 个。复用结果已按当前条件复核，不计入扫描量。` : '';
   $('#pCopy').hidden = !run.results.length;
+  $('#pStorage').hidden=!run.storageHint;
+  $('#pStorage').textContent=run.storageHint||'';
 }
 function updateActions() {
   const go = $('#go'), resume = $('#resume');
-  const running = !!controller;
+  const running = !!controller || recovering;
   for (const el of $$('#controls article, #presets')) el.inert = running || S.inspecting || S.switching;
   for (const el of $$('#nav button')) el.disabled = running || S.inspecting || S.switching;
   $('#version').disabled = running || S.inspecting || S.switching;
   $('#verline button')?.toggleAttribute('disabled', running || S.inspecting || S.switching);
   if (S.page === 'search') {
-    go.disabled = S.switching || (!running && problems.size > 0);
+    go.disabled = recovering || S.switching || (!running && problems.size > 0);
     go.textContent = running ? '停止搜索' : problems.size ? '请修正 ' + problems.size + ' 项条件' : '开始筛选';
     go.classList.toggle('danger', running);
     go.classList.toggle('primary', !running);
-    resume.hidden = running || !sameQuery(S.run) || !S.run.next;
+    resume.hidden = running || !sameQuery(S.run) || !S.run.next || S.run.busy;
     if (S.run?.next) resume.textContent = `从 ${S.run.next} 继续`;
   } else {
     go.textContent = S.inspecting ? '分析中…' : '分析种子';
@@ -1024,6 +1315,11 @@ function updateActions() {
 
 /* ───────── 结果卡片 ───────── */
 function resultCard(r, ctx) {
+  if (r.seedOnly) return h('article',{class:'result'},h('div',{class:'rhead'},
+    h('button',{class:'seed',text:r.seed,title:'复制种子',onclick:()=>copy(r.seed)}),
+    h('small',{text:'详情需重新分析'}),
+    h('div',{class:'row'},h('button',{class:'go-route',text:'怎么走',onclick:()=>openDetail(r,ctx,'route')}),
+      h('button',{class:'text',text:'详情',onclick:()=>openDetail(r,ctx)}))));
   const match = highlights(ctx.tree, r);
   const acts = r.acts || [];
   const ev = r.compact ? { ok: true } : evaluateSafe(ctx.tree, r);
@@ -1424,9 +1720,9 @@ function renderLibrary() {
       all.length ? h('button', { text: '复制全部种子', onclick: () => copy(all.map(x => x.seed).join('\n')) }) : null,
       all.length ? h('button', { text: '导出', onclick: () => copy(JSON.stringify(all.map(({ result, ...x }) => x)), '已复制收藏 JSON') }) : null,
       h('button', { text: '导入', onclick: importSaved })));
-  if (!all.length) return lib.replaceChildren(head, h('div', { class: 'empty-state' }, h('img', { src: 'tower.svg', alt: '', class: 'art', width: 640, height: 260 }),
+  if (!all.length) return lib.replaceChildren(head,recentTasks(), h('div', { class: 'empty-state' }, h('img', { src: 'tower.svg', alt: '', class: 'art', width: 640, height: 260 }),
     h('h3', { text: '收藏夹还是空的' }), h('p', { text: '在搜索结果或单种分析里点 ☆ 即可收藏，可添加备注、随时复查。' })));
-  lib.replaceChildren(head, h('div', { class: 'library' }, all.map(item => {
+  lib.replaceChildren(head,recentTasks(), h('div', { class: 'library' }, all.map(item => {
     const party = { ...item.party, version: item.version, picks: item.party.picks || item.party.players.map(() => '') };
     const same = item.version === S.version;
     return h('article', { class: 'result saved' },
@@ -1581,7 +1877,8 @@ function openHelp() {
     h('h4', { text: '规则版本' }),
     h('p', { text: '点击顶部版本号切换主线或 Beta。草稿、预设、收藏和续搜按版本区分。通过 SSH 访问时，可导入自己电脑的版本文件。' }),
     h('h4', { text: '计算前提' }), notesList(),
-    h('h4', { text: '隐私' }), h('p', { text: (cat.service ? '筛选和分析请求会发送到当前站点的服务器。' : '计算在运行塔镜的电脑上完成。通过 SSH 预览时，查询会交给开发机。') + '预设与收藏只保存在当前浏览器。' })));
+    h('h4',{text:'刷新和断点'}), h('p',{text:'刷新可恢复种子和已确认的断点。自动续搜中断后，60 秒内刷新可在倒计时后继续同一轮。关闭页面后不会在后台代跑。收藏夹中可载入或删除最近 3 次搜索。'}),
+    h('h4', { text: '隐私' }), h('p', { text: (cat.service ? '筛选和分析请求会发送到当前站点的服务器。' : '计算在运行塔镜的电脑上完成。通过 SSH 预览时，查询会交给开发机。') + '断点、预设与收藏只保存在当前浏览器。' })));
 }
 
 /* ───────── 规则版本 ───────── */
@@ -1624,6 +1921,7 @@ function applyCatalog(c) {
   S.version = c.version;
 }
 async function switchVersion(v, opts = {}) {
+  cancelCountdown(true);
   if (S.switching) return false;
   if (v === S.version) return true;
   if (controller || S.inspecting) { toast('请先停止当前搜索或分析，再切换版本。', true); return false; }
@@ -1789,6 +2087,7 @@ const PAGES = {
   saved: ['收藏夹', '收藏的种子与备注，保存在本机浏览器。']
 };
 function setPage(page) {
+  if (page!==S.page) cancelCountdown(true);
   S.page = page;
   $$('#nav button').forEach(b => { const on = b.dataset.page === page; b.classList.toggle('on', on); b.setAttribute('aria-current', on ? 'page' : 'false'); });
   $('#title').textContent = PAGES[page][0];
@@ -1871,8 +2170,7 @@ function bind() {
   $('#assume').addEventListener('click', () => modal('计算前提', notesList()));
   $('#close').addEventListener('click', closeModal);
   $('#modal').addEventListener('click', e => { if (e.target === e.currentTarget) closeModal(); });
-  window.addEventListener('beforeunload', e => { if (controller) { e.preventDefault(); e.returnValue = ''; } });
-  window.addEventListener('pagehide', stopSearch);
+  window.addEventListener('pagehide', leavingPage);
   $('#version').addEventListener('click', openVersions);
   $('#checkHistory').addEventListener('click', openHistory);
   readSettings();
@@ -1913,12 +2211,14 @@ async function boot() {
   S.tree = defaultTree();
   S.party.version = S.version;
   loadDraft();
+  setupTasks();
   bind();
   renderVersion();
   changed(true);
   updateSavedCount();
   const hash = location.hash.slice(1);
-  setPage(PAGES[hash] ? hash : 'search');
+  setPage(Object.hasOwn(PAGES,hash) ? hash : 'search');
+  restoreTab();
 }
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { leaf, group, evaluate, highlights, serialize, normalizeSeed, parseInstall, eventRows, applyCatalog, routePlan, routeSummary };

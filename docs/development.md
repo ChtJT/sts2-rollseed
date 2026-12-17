@@ -14,6 +14,12 @@
 
 如果安装了 Node.js，验证脚本还会运行浏览器条件、历史记录和自动续搜的逻辑测试。自动续搜用虚拟时间核对 10 分钟边界、限流退避、突然断线、断点回绕及取消。需要完整浏览器回归时，可在已安装 Playwright 和 Chromium 的开发机执行 `node tests/service-ui.cjs`。可用 `PLAYWRIGHT_CORE` 指定 playwright-core 模块路径，`CHROMIUM` 指定浏览器路径。测试只连接临时回环服务。
 
+另运行 `node tests/restore-ui.cjs`，用本地分块响应在半行进度处中断，核对刷新前后的游标、计数、限流退避、跨标签页竞争、版本隔离和空间不足时的降级。使用 Node.js 22 或更新版本。
+
+恢复记录存于[当前标签页](https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage)，最近 3 次搜索另存于同源的本地存储。单标签页记录限 1 MiB，最近搜索合计限 512 KiB。每次命中、页面隐藏、退出和停止时立即写入，其他进度每 2 秒写入一次。单条记录最多保留最近 200 个种子的精简预览。容量不足时依次只存种子码、只存断点和计数。浏览器拒绝写入时仍可搜索。
+
+同一任务优先通过 [Web Locks](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) 独占续搜。缺少该接口时使用本地心跳做尽力协调。共享存储也不可用时停用自动恢复。标签页之间传递的任务编号仅用于本机协调，不提交给搜索服务。可在打开时带上 `#norestore` 暂时禁用本页恢复，或把本地存储中的 `spirelens.flags` 设为 `{"restore":false}` 后刷新。
+
 ## 安装与历史核对
 
 原生程序使用 `spirelens detect` 输出匹配结果和当前支持的版本列表。通过 `STS2_DIR` 可以显式指定包含 release_info.json 的游戏目录或 Mac 的应用包。通过 `STEAM_DIR` 可以指定 Steam 根目录。显式设置优先。自动检测只读 Steam 库列表、游戏清单和发行元数据。安装版本未知或标记冲突时，`detected.matched` 为 null。

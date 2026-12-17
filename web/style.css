@@ -557,3 +557,22 @@ dialog > .heading h2 { font-size: 16px; }
 .packlist { display: grid; gap: .15rem; margin-top: .35rem; font-size: 12px; }
 .packlist span:not(.unlocked) { opacity: .75; text-decoration: line-through; }
 .packlist .unlocked { color: var(--ok); }
+
+/* 恢复提示在窄屏按文档顺序排版，给底部操作区留出空间。 */
+.restore, .recent {
+  padding: 1rem 1.15rem; border: 1px solid var(--line2); border-radius: var(--radius);
+  background: linear-gradient(120deg, rgba(231,192,122,.05), transparent 85%), var(--panel2);
+  overflow-wrap: anywhere;
+}
+.restore, .restore > div, .recent > article { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1rem; }
+.restore, .recent > article { justify-content: space-between; }
+.restore b, .recent h3 { color: var(--gold2); }
+.restore small, .recent small { display: block; color: var(--muted); margin-top: .18rem; }
+.recent > article { margin-top: .7rem; padding-top: .7rem; border-top: 1px solid var(--line); }
+#library .recent { margin-bottom: 1rem; }
+#pStorage { color: var(--amber); }
+@media (max-width: 520px) {
+  .restore, .recent { padding: .8rem; }
+  .restore .row, .recent .row { gap: .3rem; }
+  .restore button, .recent button { padding: .48rem .62rem; }
+}
